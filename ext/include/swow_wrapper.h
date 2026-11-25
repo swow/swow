@@ -194,6 +194,12 @@ typedef atomic_bool swow_atomic_bool;
 # define swow_atomic_bool_load(atomic) atomic_load(atomic)
 # define swow_atomic_bool_exchange(atomic, desired) atomic_exchange(atomic, desired)
 #endif
+
+/* PHP 8.7 removed ZEND_RETURN_VALUE; keep the name so the arginfo macros still
+ * compile and a future value change is honoured */
+#ifndef ZEND_RETURN_VALUE
+# define ZEND_RETURN_VALUE 0
+#endif
 /* }}} */
 
 /* ZTS */
