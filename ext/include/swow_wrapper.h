@@ -278,11 +278,19 @@ static zend_always_inline bool zend_char_has_nul_byte(const char *s, size_t know
 
 /* string */
 
+/* the parser reads _error_code before PHP 8.7 and _expected_type from 8.7 on */
+#if PHP_VERSION_ID >= 80700
+# define SWOW_ZPP_SET_STRING_ERROR() \
+    _expected_type = Z_EXPECTED_STRING
+#else
+# define SWOW_ZPP_SET_STRING_ERROR() \
+    _error_code = ZPP_ERROR_WRONG_ARG
+#endif
+
 #define SWOW_PARAM_STRINGABLE(dest_string)  \
     Z_PARAM_PROLOGUE(0, 0); \
     if (UNEXPECTED(!swow_parse_arg_stringable(_arg, &dest_string, _i))) { \
-        _expected_type = Z_EXPECTED_STRING; \
-        _error_code = ZPP_ERROR_WRONG_ARG; \
+        SWOW_ZPP_SET_STRING_ERROR(); \
         break; \
     }
 

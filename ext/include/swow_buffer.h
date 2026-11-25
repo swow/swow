@@ -220,11 +220,21 @@ SWOW_INTERNAL
 
 /* buffer ZPP helper */
 
+/* the parameter error is described by a zpp_error code before PHP 8.7 and by a
+ * zend_expected_type from 8.7 on */
+#if PHP_VERSION_ID >= 80700
+# define SWOW_ZPP_SET_CLASS_OR_STRING_ERROR() \
+    _expected_type = Z_EXPECTED_CLASS_OR_STRING
+#else
+# define SWOW_ZPP_SET_CLASS_OR_STRING_ERROR() \
+    _error_code = ZPP_ERROR_WRONG_CLASS_OR_STRING
+#endif
+
 #define SWOW_PARAM_STRINGABLE_EXPECT_BUFFER_FOR_READING(dest_string) \
     Z_PARAM_PROLOGUE(0, 0); \
     if (UNEXPECTED(!swow_parse_arg_stringable_expect_buffer_for_reading(_arg, &dest_string, _i))) { \
         _error = ZSTR_VAL((zend_ce_stringable)->name); \
-        _error_code = ZPP_ERROR_WRONG_CLASS_OR_STRING; \
+        SWOW_ZPP_SET_CLASS_OR_STRING_ERROR(); \
         break; \
     }
 
@@ -232,7 +242,7 @@ SWOW_INTERNAL
     Z_PARAM_PROLOGUE(0, 0); \
     if (UNEXPECTED(!swow_parse_arg_buffer_or_stringable_for_reading(_arg, &dest_s_buffer, &dest_string, _i))) { \
         _error = ZSTR_VAL((zend_ce_stringable)->name); \
-        _error_code = ZPP_ERROR_WRONG_CLASS_OR_STRING; \
+        SWOW_ZPP_SET_CLASS_OR_STRING_ERROR(); \
         break; \
     }
 
