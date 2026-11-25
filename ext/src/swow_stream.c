@@ -41,6 +41,14 @@ CAT_GLOBALS_DECLARE(swow_stream);
 
 /* php-src: f078bca729f4ab1bc2d60370e83bfa561f86b88d */
 
+/* the default socket timeout moved from the file globals to the core globals in
+ * PHP 8.7 */
+#if PHP_VERSION_ID >= 80700
+# define SWOW_DEFAULT_SOCKET_TIMEOUT PG(default_socket_timeout)
+#else
+# define SWOW_DEFAULT_SOCKET_TIMEOUT FG(default_socket_timeout)
+#endif
+
 #define SWOW_STREAM_MEMBERS(stream, swow_sock, sock, socket) \
     swow_netstream_data_t *swow_sock = (swow_netstream_data_t *) (stream)->abstract; \
     php_netstream_data_t *sock = EXPECTED(swow_sock != NULL) ? &swow_sock->sock : NULL; \
@@ -194,7 +202,7 @@ SWOW_API php_stream *swow_stream_socket_factory(
     swow_sock = (swow_netstream_data_t *) pecalloc(1, sizeof(*swow_sock), persistent_id ? 1 : 0);
     sock = &swow_sock->sock;
     sock->is_blocked = 1;
-    sock->timeout.tv_sec = FG(default_socket_timeout);
+    sock->timeout.tv_sec = SWOW_DEFAULT_SOCKET_TIMEOUT;
     sock->timeout.tv_usec = 0;
     /* we don't know the socket until we have determined if we are binding or connecting */
     sock->socket = -1;
@@ -2717,7 +2725,7 @@ static PHP_FUNCTION(swow_socket_export_stream)
     stream_data = (php_netstream_data_t *) stream->abstract;
     stream_data->socket = socket->bsd_socket;
     stream_data->is_blocked = socket->blocking;
-    stream_data->timeout.tv_sec = FG(default_socket_timeout);
+    stream_data->timeout.tv_sec = SWOW_DEFAULT_SOCKET_TIMEOUT;
     stream_data->timeout.tv_usec = 0;
 
     php_stream_to_zval(stream, &socket->zstream);
