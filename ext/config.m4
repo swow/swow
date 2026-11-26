@@ -422,6 +422,7 @@ EOF
     swow_stream_wrapper.c \
     swow_ssl.c \
     swow_signal.c \
+    swow_time_duration.c \
     swow_watchdog.c \
     swow_closure.c \
     swow_ipaddress.c \

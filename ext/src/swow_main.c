@@ -33,6 +33,7 @@
 #include "swow_socket.h"
 #include "swow_dns.h"
 #include "swow_stream.h"
+#include "swow_time_duration.h"
 #include "swow_signal.h"
 #include "swow_watchdog.h"
 #include "swow_closure.h"
@@ -286,6 +287,7 @@ PHP_MINIT_FUNCTION(swow)
         swow_dns_module_init,
         swow_stream_module_init,
         swow_signal_module_init,
+        swow_time_duration_module_init,
         swow_watchdog_module_init,
         swow_closure_module_init,
 #ifdef SWOW_HAVE_MONGODB
@@ -338,6 +340,7 @@ PHP_MSHUTDOWN_FUNCTION(swow)
         swow_proc_open_module_shutdown,
         swow_closure_module_shutdown,
         swow_watchdog_module_shutdown,
+        swow_time_duration_module_shutdown,
         swow_stream_module_shutdown,
         swow_socket_module_shutdown,
         swow_event_module_shutdown,
@@ -399,6 +402,7 @@ PHP_RINIT_FUNCTION(swow)
         swow_dns_runtime_init,
         swow_stream_runtime_init,
         swow_watchdog_runtime_init,
+        swow_time_duration_runtime_init,
 #ifdef SWOW_HAVE_MONGODB
         swow_mongodb_runtime_init,
 #endif
@@ -446,6 +450,7 @@ PHP_RSHUTDOWN_FUNCTION(swow)
         swow_process_runtime_shutdown,
         swow_watchdog_runtime_shutdown,
         swow_stream_runtime_shutdown,
+        swow_time_duration_runtime_shutdown,
 #ifdef ZTS
         swow_thread_runtime_shutdown,
 #endif
