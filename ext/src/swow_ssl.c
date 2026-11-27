@@ -33,6 +33,12 @@
 
 #ifdef CAT_SSL
 
+#if OPENSSL_VERSION_NUMBER < 0x40100000L
+/* ASN1_STRING_get_length() arrived in OpenSSL 4.1 as the size_t replacement for
+ * the now deprecated int-returning ASN1_STRING_length() */
+#define ASN1_STRING_get_length(string) ((size_t) ASN1_STRING_length(string))
+#endif
+
 bool swow_ssl_resolve_stream_path(zend_string *path, const char *option_name, char *resolved_path)
 {
     if (ZSTR_LEN(path) == 0) {
@@ -571,7 +577,7 @@ cat_bool_t swow_ssl_enable_server_sni(const zval *zconfig, swow_ssl_server_sni_d
 #endif
                             matchers++;
                             swow_ssl_server_sni_data_add_cert(contexts,
-                                name_data, ASN1_STRING_length(name->d.ia5), ctx);
+                                name_data, ASN1_STRING_get_length(name->d.ia5), ctx);
                         }
                     }
                     GENERAL_NAMES_free(san_names);
@@ -722,21 +728,24 @@ static zend_string *swow_ssl_peer_verification_error(cat_ssl_t *ssl)
         if (has_service_id) {
             return strpprintf(0, "Peer certificate subjectAltName did not match expected name `%s'", ssl->expected_peer_name);
         }
-        X509_NAME *subject = X509_get_subject_name(peer);
-        int length = X509_NAME_get_text_by_NID(subject, NID_commonName, NULL, 0);
-        if (length < 0) {
+        const X509_NAME *subject = X509_get_subject_name(peer);
+        /* OpenSSL 1.1 declares the lookup with a non-const name; it never modifies it */
+        int cn_index = X509_NAME_get_index_by_NID((X509_NAME *) subject, NID_commonName, -1);
+        if (cn_index < 0) {
             return ZSTR_INIT_LITERAL("Unable to locate peer certificate CN", 0);
         }
-        zend_string *common_name = zend_string_alloc(length, 0);
-        X509_NAME_get_text_by_NID(subject, NID_commonName, ZSTR_VAL(common_name), length + 1);
+        const ASN1_STRING *cn = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, cn_index));
+        const unsigned char *cn_data = ASN1_STRING_get0_data(cn);
+        size_t cn_length = ASN1_STRING_get_length(cn);
+        /* ASN1_STRING_get0_data() does not terminate the value, so look for an
+         * embedded NUL inside the recorded length instead of calling strlen() */
         zend_string *message;
-        if ((size_t) length != strlen(ZSTR_VAL(common_name))) {
-            message = strpprintf(0, "Peer certificate CN=`%.*s' is malformed", length, ZSTR_VAL(common_name));
+        if (cn_length > 0 && memchr(cn_data, '\0', cn_length) != NULL) {
+            message = strpprintf(0, "Peer certificate CN=`%.*s' is malformed", (int) cn_length, (const char *) cn_data);
         } else {
             message = strpprintf(0, "Peer certificate CN=`%.*s' did not match expected CN=`%s'",
-                length, ZSTR_VAL(common_name), ssl->expected_peer_name);
+                (int) cn_length, (const char *) cn_data, ssl->expected_peer_name);
         }
-        zend_string_release(common_name);
         return message;
     }
     if (error == X509_V_ERR_UNSPECIFIED && ssl->peer_fingerprints != NULL) {
