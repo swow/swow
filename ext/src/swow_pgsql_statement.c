@@ -22,7 +22,7 @@
 
 #include "php_version.h"
 
-// from ext/pdo_pgsql/pgsql_statement.c @ 810a9e58dc03a93351d2ff093676871a0cc3ea03
+// from ext/pdo_pgsql/pgsql_statement.c @ 48a344a1994e80d4e7249b9373837f4c7442a10f
 #include "php.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
@@ -202,6 +202,11 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
         PGresult *res;
         res = swow_PQclosePrepared(H->server, S->stmt_name);
         if (res) {
+#if PHP_VERSION_ID >= 80600
+            if (H->prepared_stmts && PQresultStatus(res) == PGRES_COMMAND_OK) {
+                zend_hash_str_del(H->prepared_stmts, S->stmt_name, strlen(S->stmt_name));
+            }
+#endif // PHP_VERSION_ID >= 80600
             PQclear(res);
         }
 
@@ -369,6 +374,11 @@ stmt_retry:
                 case PGRES_TUPLES_OK:
                     /* it worked */
                     S->is_prepared = true;
+#if PHP_VERSION_ID >= 80600
+                    if (H->prepared_stmts) {
+                        zend_hash_str_add_empty_element(H->prepared_stmts, S->stmt_name, strlen(S->stmt_name));
+                    }
+#endif // PHP_VERSION_ID >= 80600
                     PQclear(S->result);
                     S->result = NULL;
                     break;
