@@ -58,7 +58,7 @@ SWOW_API CAT_GLOBALS_DECLARE(swow_time_duration);
 #define TIMELIB_ERROR_DIVISION_BY_ZERO 0x0C
 #define TIMELIB_ERROR_OVERFLOW 0x0D
 
-// from ext/date/lib/duration.h @ 1d397fcd57f09f69b515e275723c5d7f269148f8
+// from ext/date/lib/timelib.h @ 2270f786022bf4b4563d6560ec9e8b6aac7ed5c2
 
 typedef struct _timelib_duration {
     uint64_t seconds;
@@ -338,7 +338,7 @@ typedef struct php_date_time_duration {
 		d = php_date_time_duration_from_obj(__##d); \
 	}
 
-// form ext/date/php_time.c @ 5f9eb6db8abd71c5226bf1142fe0752f6405719d
+// from ext/date/php_time.c @ 5f9eb6db8abd71c5226bf1142fe0752f6405719d
 
 static zend_class_entry *php_date_ce_time_duration;
 static zend_class_entry *php_date_ce_time_timeexception;
@@ -918,7 +918,7 @@ PHP_METHOD(Time_Duration, compare)
     RETURN_LONG(timelib_duration_compare(&a->duration, &b->duration));
 }
 
-// form ext/date/php_time.c @ 5f9eb6db8abd71c5226bf1142fe0752f6405719d
+// from ext/date/php_time.c @ 5f9eb6db8abd71c5226bf1142fe0752f6405719d
 
 /* Before PHP 8.6 a class without this handler makes unserialize() of the C:
  * format build an instance with uninitialized properties, which the core
@@ -970,7 +970,7 @@ static int time_duration_object_compare(zval *a, zval *b)
     return timelib_duration_compare(&Z_DATE_TIME_DURATION_P(a)->duration, &Z_DATE_TIME_DURATION_P(b)->duration);
 }
 
-// from ext/date/time_duration_arginfo.h @ 00cc4fe03fbfe0e5ea5f3086c1efccbdb94a77e5
+// from ext/date/time_arginfo.h @ 00cc4fe03fbfe0e5ea5f3086c1efccbdb94a77e5
 
 static const zend_function_entry class_Time_Duration_methods[] = {
     ZEND_ME(Time_Duration, __construct, arginfo_class_Time_Duration___construct, ZEND_ACC_PRIVATE)
