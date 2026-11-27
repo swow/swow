@@ -37,14 +37,18 @@
 #include "cat_time.h"
 #include "cat_socket.h"
 
-// from main/streams/plain_wrapper.c @ 8330ca37edb41b5f34a0934c99e70e2d2a6ead71
+// from main/streams/plain_wrapper.c @ e596efcdd77788644848ca44133022a434ef519e
 
 #include "php.h"
 #include "php_globals.h"
 #include "php_network.h"
 #include "php_open_temporary_file.h"
 #include "ext/standard/file.h"
+#if PHP_VERSION_ID >= 80700
+#include "main/flock_compat.h"
+#else
 #include "ext/standard/flock_compat.h"
+#endif
 #include "ext/standard/php_filestat.h"
 #if PHP_VERSION_ID < 80300
 #include "ext/standard/php_rand.h"
@@ -371,7 +375,7 @@ static int swow_win32_check_trailing_space(const char *path, const size_t path_l
 }
 #endif
 
-// from main/streams/cast.c @ 8330ca37edb41b5f34a0934c99e70e2d2a6ead71
+// from main/streams/cast.c @ 43b6f644f7d7b29ee5aff4dbbea02fe0d885e20e
 static void swow_stream_mode_sanitize_fdopen_fopencookie(php_stream *stream, char *result)
 {
     /* replace modes not supported by fdopen and fopencookie, but supported
@@ -2110,6 +2114,10 @@ SWOW_API  php_stream *_swow_stream_fopen(const char *filename, const char *mode,
             case PHP_STREAM_PERSISTENT_FAILURE:
                 efree(persistent_id);
                 return ret;
+
+            case PHP_STREAM_PERSISTENT_NOT_EXIST:
+                /* Fallthrough to open new stream */
+                break;
         }
     }
     fd = swow_fs_open(realpath, open_flags, 0666);
