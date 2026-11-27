@@ -16,7 +16,7 @@
   +--------------------------------------------------------------------------+
  */
 
-// from ext/standard/dns_win32.c @ 34ea00fda3045c39e10683465ec552e64f47f4c0
+// from ext/standard/dns_win32.c @ 4fbeee21f778477cac6b2eeac27895cd473f41a1
 // Only DnsQuery_A() moves into the thread pool; argument handling, the query loop and the record
 // conversion are kept as in PHP so that the hooked functions return exactly the same values.
 
