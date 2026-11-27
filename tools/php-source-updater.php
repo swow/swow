@@ -101,8 +101,14 @@ declare(strict_types=1);
                 continue;
             }
 
-            // update comment
-            $content = preg_replace('|// from ([^ ]*) @ ([a-f0-9]{40})|', "// from {$fromFile} @ {$headCommit}", $content);
+            // update comment, only for the marker that is being updated: a file
+            // may track more than one source file
+            $content = preg_replace(
+                '|// from ' . preg_quote($fromFile, '|') . ' @ ' . $fromCommit . '|',
+                "// from {$fromFile} @ {$headCommit}",
+                $content,
+                1
+            );
             file_put_contents($file, $content);
 
             // try patch
