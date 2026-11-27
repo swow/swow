@@ -301,7 +301,7 @@ _cleanup:
 #ifndef OPENSSL_NO_TLSEXT
 
 // TODO: implement this (open_basedir limitation)
-// // from ext/openssl/openssl.c @ eb4bd0b79672438f80c75b78006c3a8101a5fa19
+// // from ext/openssl/openssl.c @ 2d50c06de5ff038b71be6304b47021ac3be02572
 
 // /* openssl file path check error function */
 // static void swow_php_openssl_check_path_error(uint32_t arg_num, int type, const char *format, ...)
