@@ -14,7 +14,7 @@
    +----------------------------------------------------------------------+
 */
 
-// from ext/curl/multi.c @ 595abc18eeb80fd3301aff929260dc0b0d47b26a
+// from ext/curl/multi.c @ bf64f588045bdfdd6685a242db0e09a049a1fc5e
 
 // @see: https://github.com/php/php-src/pull/13347
 #if !defined(__cplusplus) && !defined(_MSC_VER) && defined(HAVE_WTYPEDEF_REDEFINITION)
@@ -508,7 +508,7 @@ static bool _php_curl_multi_setopt(php_curlm *mh, zend_long option, zval *zvalue
             char *error_str = NULL;
             if (UNEXPECTED(!swow_is_callable_ex(zvalue, /* object */ NULL, /* check_flags */ 0, /* callable_name */ NULL, &mh->handlers.server_push, /* error */ &error_str))) {
                 if (!EG(exception)) {
-                    zend_argument_type_error(2, "must be a valid callback for option CURLMOPT_PUSHFUNCTION, %s", error_str);
+                    zend_argument_type_error(3, "must be a valid callback for option CURLMOPT_PUSHFUNCTION, %s", error_str);
                 }
                 efree(error_str);
                 return false;

@@ -15,7 +15,7 @@
    +----------------------------------------------------------------------+
 */
 
-// from ext/curl/curl_private.h @ 93fa5f3c882e5b51342fa0674d25d5d29d7a0546
+// from ext/curl/curl_private.h @ 93cb2764e1a6e9ccacc3569f46c7fa7a55b1e6ac
 
 #ifndef _SWOW_CURL_PRIVATE_H
 #define _SWOW_CURL_PRIVATE_H
@@ -29,6 +29,10 @@
 
 #include <curl/curl.h>
 #include <curl/multi.h>
+
+#if LIBCURL_VERSION_NUM < 0x080200 /* Available since 8.2.0 */
+# define CURLOPT_MAIL_RCPT_ALLOWFAILS CURLOPT_MAIL_RCPT_ALLLOWFAILS
+#endif
 
 #define CURLOPT_RETURNTRANSFER 19913
 #define CURLOPT_BINARYTRANSFER 19914 /* For Backward compatibility */
