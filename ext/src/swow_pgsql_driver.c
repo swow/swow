@@ -26,7 +26,7 @@
 # endif
 #endif
 
-// from ext/pdo_pgsql/pgsql_driver.c @ f4a17fdefd18ab40807a82c4526c52fdcb4a875a
+// from ext/pdo_pgsql/pgsql_driver.c @ eb25d512886a2cde1628b36b6c34b61d26aa8038
 
 #include "php.h"
 #include "php_ini.h"
@@ -322,6 +322,13 @@ static void pgsql_handle_closer(pdo_dbh_t *dbh) /* {{{ */
             pefree(H->lob_streams, dbh->is_persistent);
             H->lob_streams = NULL;
         }
+#if PHP_VERSION_ID >= 80600
+        if (H->prepared_stmts) {
+            zend_hash_destroy(H->prepared_stmts);
+            pefree(H->prepared_stmts, 1);
+            H->prepared_stmts = NULL;
+        }
+#endif // PHP_VERSION_ID >= 80600
         swow_pdo_pgsql_cleanup_notice_callback(H);
         if (H->server) {
             PQfinish(H->server);
@@ -343,7 +350,11 @@ static void pgsql_handle_closer(pdo_dbh_t *dbh) /* {{{ */
 
 static bool pdo_pgsql_check_chunk_size(zend_long size)
 {
+#if PHP_VERSION_ID >= 80700
+    if (size < 0 || !ZEND_IN_RANGE_OF(size, int)) {
+#else
     if (size < 0 || ZEND_LONG_EXCEEDS_INT(size)) {
+#endif
         zend_value_error("Pdo\\Pgsql::ATTR_CHUNK_SIZE must be between 0 and %d", INT_MAX);
         return false;
     }
@@ -593,7 +604,7 @@ static zend_string* pgsql_handle_quoter(pdo_dbh_t *dbh, const zend_string *unquo
             PQfreemem(escaped);
             break;
         default:
-            quoted = safe_emalloc(2, ZSTR_LEN(unquoted), 3);
+            quoted = safe_emalloc(ZSTR_LEN(unquoted) * 2, sizeof(char), 3);
             quoted[0] = '\'';
             quotedlen = PQescapeStringConn(H->server, quoted + 1, ZSTR_VAL(unquoted), ZSTR_LEN(unquoted), &err);
             if (err) {
@@ -1569,12 +1580,29 @@ static void pdo_pgsql_request_shutdown(pdo_dbh_t *dbh)
     pdo_pgsql_db_handle *H = (pdo_pgsql_db_handle *)dbh->driver_data;
 
     if(H->server) {
-        res = PQexec(H->server, "DISCARD ALL");
+#if PHP_VERSION_ID >= 80600
+        zend_string *name;
 
-        if(res) {
+        ZEND_HASH_MAP_FOREACH_STR_KEY(H->prepared_stmts, name) {
+// diff since php/php-src@eb25d512886a2cde1628b36b6c34b61d26aa8038
+            /* swow resolves PQclosePrepared at runtime and falls back to
+             * DEALLOCATE itself, so the build-time split is not needed */
+            res = swow_PQclosePrepared(H->server, ZSTR_VAL(name));
             PQclear(res);
+        } ZEND_HASH_FOREACH_END();
+        zend_hash_clean(H->prepared_stmts);
+#endif // PHP_VERSION_ID >= 80600
+
+        res = PQexec(H->server, "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; "
+            "SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES");
+
+        if (PQresultStatus(res) != PGRES_COMMAND_OK && PQstatus(H->server) == CONNECTION_OK) {
+            PQreset(H->server);
         }
+        PQclear(res);
     }
+
+    swow_pdo_pgsql_cleanup_notice_callback(H);
 }
 
 static swow_pdo_txn_bool pdo_pgsql_set_attr(pdo_dbh_t *dbh, zend_long attr, zval *val)
@@ -1702,6 +1730,13 @@ static int pdo_pgsql_handle_factory(pdo_dbh_t *dbh, zval *driver_options) /* {{{
     H->server = cat_pq_connectdb(ZSTR_VAL(conn_str.s));
     H->lob_streams = (HashTable *) pemalloc(sizeof(HashTable), dbh->is_persistent);
     zend_hash_init(H->lob_streams, 0, NULL, NULL, 1);
+#if PHP_VERSION_ID >= 80600
+    /* only a persistent connection keeps its prepared statements across requests */
+    if (dbh->is_persistent) {
+        H->prepared_stmts = (HashTable *) pemalloc(sizeof(HashTable), 1);
+        zend_hash_init(H->prepared_stmts, 0, NULL, NULL, 1);
+    }
+#endif // PHP_VERSION_ID >= 80600
 
     if (tmp_user) {
         zend_string_release_ex(tmp_user, 0);
@@ -1943,7 +1978,7 @@ zend_result swow_pgsql_module_shutdown(INIT_FUNC_ARGS)
 // compatibility
 
 #if PHP_VERSION_ID < 80100
-// from ext/pdo/pdo_dbh.c @ 41ea9d310d2d2a41dc2f4471faffcc2a71692581
+// from ext/pdo/pdo_dbh.c @ ebee4e76a83507be2f169c139b4271f83b6321ef
 bool pdo_get_long_param(zend_long *lval, const zval *value)
 {
     switch (Z_TYPE_P(value)) {

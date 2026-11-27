@@ -54,6 +54,9 @@ typedef struct {
 #endif // PHP_VERSION_ID < 80500
     bool        disable_prepares;
     HashTable       *lob_streams;
+#if PHP_VERSION_ID >= 80600
+    HashTable       *prepared_stmts;
+#endif // PHP_VERSION_ID >= 80600
     swow_fcall_info_cache *notice_callback;
     bool        default_fetching_laziness;
     zend_long   default_chunk_size;
