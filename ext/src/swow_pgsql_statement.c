@@ -221,7 +221,17 @@ static int pgsql_stmt_dtor(pdo_stmt_t *stmt)
 
     pgsql_stmt_finish(S, FIN_DISCARD|(server_obj_usable ? FIN_CLOSE|FIN_ABORT : 0));
 
-    if (server_obj_usable && S->H->running_stmt == S) {
+// diff since php/php-src@48a344a1994e80d4e7249b9373837f4c7442a10f
+    /* PDO::query() detaches database_object_handle before it destroys a failed
+     * statement, so server_obj_usable is false while the handle is still alive:
+     * the statement is owned by dbh->query_stmt_obj, which PDO releases before
+     * the driver frees H. The next statement reads running_stmt, so clear it */
+#if PHP_VERSION_ID >= 80500
+    bool handle_detached = stmt->database_object_handle == NULL;
+#else
+    bool handle_detached = Z_ISUNDEF(stmt->database_object_handle);
+#endif // PHP_VERSION_ID >= 80500
+    if ((server_obj_usable || handle_detached) && S->H->running_stmt == S) {
         S->H->running_stmt = NULL;
     }
 
