@@ -65,6 +65,15 @@ function skip_if_function_not_exist(string $function_name): void
     skip_if(!function_exists($function_name), "{$function_name} not exist");
 }
 
+/* From PHP 8.6 on the core provides the classes and the extension replaces
+ * them, so the tests only apply where the extension registered them */
+function skip_if_iopoll_not_taken_over(): void
+{
+    skip_if(!class_exists('Io\Poll\Context'), 'Io\Poll is not available');
+    skip_if((new ReflectionClass('Io\Poll\Context'))->getExtensionName() !== 'Swow',
+        'Io\Poll is provided by the core');
+}
+
 function skip_if_libcurl_before(string $version, string $reason = ''): void
 {
     skip_if(!function_exists('curl_version'), 'libcurl is required');

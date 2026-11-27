@@ -159,6 +159,16 @@ function getRandomPipePath(): string
     );
 }
 
+/* Windows has no AF_UNIX socket pair, its emulation only supports AF_INET */
+function createSocketPair(): array
+{
+    return stream_socket_pair(
+        PHP_OS_FAMILY === 'Windows' ? STREAM_PF_INET : STREAM_PF_UNIX,
+        STREAM_SOCK_STREAM,
+        STREAM_IPPROTO_IP
+    );
+}
+
 function switchProcess(): void
 {
     usleep(100 * 1000);

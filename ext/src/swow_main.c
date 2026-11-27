@@ -34,6 +34,7 @@
 #include "swow_dns.h"
 #include "swow_stream.h"
 #include "swow_time_duration.h"
+#include "swow_iopoll.h"
 #include "swow_signal.h"
 #include "swow_watchdog.h"
 #include "swow_closure.h"
@@ -134,6 +135,7 @@ static PHP_GINIT_FUNCTION(swow)
     swow_globals->ini.thread_shutdown_timeout = -1;
     swow_globals->ini.async_file = true;
     swow_globals->ini.async_tty = true;
+    swow_globals->ini.async_iopoll = true;
 
 #ifdef CAT_HAVE_CURL
     swow_curl_globals_init(swow_globals);
@@ -177,6 +179,7 @@ STD_PHP_INI_ENTRY("swow.debug_force_interval", "1", PHP_INI_SYSTEM, OnUpdateLong
 STD_PHP_INI_ENTRY("swow.thread_shutdown_timeout", "-1", PHP_INI_ALL, OnUpdateLong, ini.thread_shutdown_timeout, zend_swow_globals, swow_globals)
 STD_ZEND_INI_BOOLEAN("swow.async_file", "On", PHP_INI_ALL, swow_OnUpdateBool_only_when_startup, ini.async_file, zend_swow_globals, swow_globals)
 STD_ZEND_INI_BOOLEAN("swow.async_tty", "On", PHP_INI_ALL, swow_OnUpdateBool_only_when_startup, ini.async_tty, zend_swow_globals, swow_globals)
+STD_ZEND_INI_BOOLEAN("swow.async_iopoll", "On", PHP_INI_ALL, swow_OnUpdateBool_only_when_startup, ini.async_iopoll, zend_swow_globals, swow_globals)
 STD_ZEND_INI_BOOLEAN("swow.hook_pdo_pgsql", "On", PHP_INI_ALL, swow_OnUpdateBool_only_when_startup, ini.hook_pdo_pgsql, zend_swow_globals, swow_globals)
 #ifdef CAT_HAVE_CURL
 PHP_INI_ENTRY("curl.cainfo", "", PHP_INI_SYSTEM, NULL)
@@ -288,6 +291,7 @@ PHP_MINIT_FUNCTION(swow)
         swow_stream_module_init,
         swow_signal_module_init,
         swow_time_duration_module_init,
+        swow_iopoll_module_init,
         swow_watchdog_module_init,
         swow_closure_module_init,
 #ifdef SWOW_HAVE_MONGODB

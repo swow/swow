@@ -75,6 +75,7 @@ ZEND_BEGIN_MODULE_GLOBALS(swow)
         bool closure_serializer;
         bool async_file;
         bool async_tty;
+        bool async_iopoll;
         bool hook_pdo_pgsql;
         zend_long async_threads;
         zend_long debug_force_interval;

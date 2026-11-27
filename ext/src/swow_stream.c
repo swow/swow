@@ -1527,8 +1527,13 @@ static int swow_stream_cast(php_stream *stream, int castas, void **ret)
     }
 
 #ifdef CAT_SSL
-    if (castas != PHP_STREAM_AS_FD_FOR_SELECT &&
-        cat_socket_is_encrypted(socket)) {
+    /* the select and poll casts hand out the raw descriptor for readiness only;
+     * data pending in the encryption layer stays there, so both are allowed */
+    if (castas != PHP_STREAM_AS_FD_FOR_SELECT
+#ifdef PHP_STREAM_AS_FD_FOR_POLL
+        && castas != PHP_STREAM_AS_FD_FOR_POLL
+#endif
+        && cat_socket_is_encrypted(socket)) {
         return FAILURE;
     }
 #endif
@@ -1543,6 +1548,9 @@ static int swow_stream_cast(php_stream *stream, int castas, void **ret)
             }
             return SUCCESS;
         case PHP_STREAM_AS_FD_FOR_SELECT:
+#ifdef PHP_STREAM_AS_FD_FOR_POLL
+        case PHP_STREAM_AS_FD_FOR_POLL:
+#endif
         case PHP_STREAM_AS_FD:
         case PHP_STREAM_AS_SOCKETD:
             if (ret) {
