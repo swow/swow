@@ -20,8 +20,9 @@ $generator->saveNewCertAsFileWithKey('localhost', $certificate, 'prime256v1', 'I
 $pem = file_get_contents($certificate);
 $key = openssl_pkey_get_private($pem);
 Assert::true(openssl_pkey_export($key, $encryptedKey, 'test-password', [
+    'config' => CertificateGenerator::CONFIG,
     'encrypt_key' => true,
-    'cipher' => OPENSSL_CIPHER_AES_256_CBC,
+    'encrypt_key_cipher' => OPENSSL_CIPHER_AES_256_CBC,
 ]));
 Assert::true(openssl_x509_export($pem, $certificatePem));
 file_put_contents($certificate, $certificatePem . $encryptedKey);
