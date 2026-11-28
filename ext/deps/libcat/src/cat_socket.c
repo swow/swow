@@ -2213,6 +2213,7 @@ CAT_API void cat_socket_crypto_options_init(cat_socket_crypto_options_t *options
 {
     options->is_client = is_client;
     options->peer_name = NULL;
+    options->peer_name_check_flags = CAT_SSL_CHECK_HOST_FLAG_NONE;
     options->ca_file = NULL;
     options->ca_path = NULL;
     options->load_ca = NULL;
@@ -2381,6 +2382,7 @@ static cat_bool_t cat_socket_enable_crypto_impl(cat_socket_t *socket, const cat_
         }
         if (ioptions.verify_peer_name) {
             ssl->expected_peer_name = cat_strdup(ioptions.peer_name);
+            ssl->peer_name_check_flags = ioptions.peer_name_check_flags;
         }
     }
     ssl->verify_peer = ioptions.verify_peer;
@@ -2957,7 +2959,7 @@ static int cat_socket_internal_udg_wait_readable(cat_socket_internal_t *socket_i
     }
     socket_i->context.io.read.coroutine = CAT_COROUTINE_G(current);
     socket_i->io_flags |= CAT_SOCKET_IO_FLAG_READ;
-    ret = cat_poll_one(socket_i->u.udg.readfd, POLLIN, NULL, timeout);
+    ret = cat_poll_one_ex(socket_i->u.udg.readfd, POLLIN, NULL, timeout, CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
     socket_i->io_flags ^= CAT_SOCKET_IO_FLAG_READ;
     socket_i->context.io.read.coroutine = NULL;
     if (ret == CAT_RET_OK) {
@@ -3554,7 +3556,7 @@ static cat_never_inline cat_bool_t cat_socket_internal_udg_write(
                     }
                 }
                 socket_i->u.udg.write_coroutine = CAT_COROUTINE_G(current);
-                cat_ret_t poll_ret = cat_poll_one(socket_i->u.udg.writefd, POLLOUT, NULL, timeout);
+                cat_ret_t poll_ret = cat_poll_one_ex(socket_i->u.udg.writefd, POLLOUT, NULL, timeout, CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
                 socket_i->u.udg.write_coroutine = NULL;
                 if (poll_ret == CAT_RET_OK) {
                     continue;
@@ -4557,7 +4559,7 @@ static ssize_t cat_socket_internal_peekfrom(
                 nread = 0;
                 if (timeout != 0) {
                     /* wait for readable when timeout is not 0 */
-                    cat_ret_t ret = cat_poll_one(fd, POLLIN, NULL, timeout);
+                    cat_ret_t ret = cat_poll_one_ex(fd, POLLIN, NULL, timeout, CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
                     if (ret == CAT_RET_OK) {
                         continue;
                     } else if (ret == CAT_RET_NONE) {
@@ -4878,7 +4880,7 @@ static cat_always_inline ssize_t cat_socket_internal_native_sendfile(cat_socket_
                 cat_ret_t ret;
                 cat_socket_internal_sendfile_wait_start(socket_i);
                 CAT_TIME_WAIT_START() {
-                    ret = cat_poll_one(fd, POLLOUT, NULL, timeout);
+                    ret = cat_poll_one_ex(fd, POLLOUT, NULL, timeout, CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
                 } CAT_TIME_WAIT_END(timeout);
                 cat_socket_internal_sendfile_wait_end(socket_i);
                 if (unlikely(ret != CAT_RET_OK)) {

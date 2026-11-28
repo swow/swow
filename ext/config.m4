@@ -540,6 +540,7 @@ EOF
       cat_channel.c \
       cat_sync.c \
       cat_event.c \
+      cat_interrupt.c \
       cat_poll.c \
       cat_time.c \
       cat_socket.c \

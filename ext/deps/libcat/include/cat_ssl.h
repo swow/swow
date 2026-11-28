@@ -205,6 +205,15 @@ typedef struct cat_ssl_peer_fingerprint_s {
 #define CAT_SSL_PEER_FINGERPRINT_END {NULL, NULL}
 
 typedef struct cat_ssl_s cat_ssl_t;
+
+typedef enum cat_ssl_check_host_flag_e {
+    CAT_SSL_CHECK_HOST_FLAG_NONE = 0,
+    CAT_SSL_CHECK_HOST_FLAG_STRICT_WILDCARD = 1 << 0,
+    CAT_SSL_CHECK_HOST_FLAG_ALLOW_COMMON_NAME = 1 << 1,
+} cat_ssl_check_host_flag_t;
+
+typedef int cat_ssl_check_host_flags_t;
+
 /* Called after OpenSSL returns; false ends the connection before application data
  * is delivered. The callback must not yield or perform TLS I/O on this connection. */
 typedef cat_bool_t (*cat_ssl_renegotiation_callback_t)(cat_ssl_t *ssl, void *data);
@@ -221,6 +230,8 @@ struct cat_ssl_s {
     unsigned int verify_peer :1;
     unsigned int allow_self_signed :1;
     const char *expected_peer_name;
+    /* the flags for the check of expected_peer_name, see cat_ssl_check_host_flag_e */
+    cat_ssl_check_host_flags_t peer_name_check_flags;
     /* Retained for diagnostics when OpenSSL discards an unverified peer certificate. */
     X509 *failed_peer_certificate;
     /* Preserve the OpenSSL reason before formatting drains its thread-local error queue. */
@@ -296,7 +307,31 @@ CAT_API cat_bool_t cat_ssl_is_established(const cat_ssl_t *ssl);
 CAT_API cat_ssl_ret_t cat_ssl_handshake(cat_ssl_t *ssl);
 
 CAT_API cat_bool_t cat_ssl_verify_peer(cat_ssl_t *ssl, cat_bool_t allow_self_signed);
+/*
+ * Peer identity matching. The flags change how the reference name is compared
+ * with the names in the peer certificate.
+ *
+ * CAT_SSL_CHECK_HOST_FLAG_NONE follows RFC 6125: only a subjectAltName entry
+ * names a host, and a wildcard may fill part of the left-most label. The
+ * subject common name stays unread even when the certificate carries no
+ * subjectAltName, as current browsers do.
+ *
+ * CAT_SSL_CHECK_HOST_FLAG_STRICT_WILDCARD accepts a wildcard only when it is
+ * the whole left-most label, as RFC 9525 6.3 and the CA/B baseline requirements
+ * require.
+ *
+ * CAT_SSL_CHECK_HOST_FLAG_ALLOW_COMMON_NAME also reads the subject common name,
+ * as the PHP stream layer does. The certificate decides whether that name is
+ * present: when it carries a DNS-ID, a URI-ID or a SRV-ID, only that entry may
+ * name the host, as RFC 6125 6.4.4 requires. A certificate that carries no such
+ * entry, or only an IP entry, is named by its common name then.
+ *
+ * A numeric reference name stays an IP identity under every flag, so only an IP
+ * SAN may name it.
+ */
 CAT_API cat_bool_t cat_ssl_check_host(cat_ssl_t *ssl, const char *name, size_t name_length);
+CAT_API cat_bool_t cat_ssl_check_host_ex(cat_ssl_t *ssl, const char *name, size_t name_length,
+    cat_ssl_check_host_flags_t flags);
 
 CAT_API int cat_ssl_read_encrypted_bytes(cat_ssl_t *ssl, char *buffer, size_t size);
 CAT_API int cat_ssl_write_encrypted_bytes(cat_ssl_t *ssl, const char *buffer, size_t length);
