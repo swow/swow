@@ -4106,6 +4106,56 @@ namespace Swow\Process
 namespace Swow\Debug
 {
     /**
+     * Native breakpoints: traps are installed on opcodes in place, so code
+     * without breakpoints runs at full speed. A hit pauses only the coroutine
+     * that reaches it. Unavailable while the JIT may be active and on Windows.
+     */
+    final class Breakpoints
+    {
+        /** @return array{'available': bool, 'reason': string|null, 'vmKind': string, 'jit': bool} */
+        public static function getStatus(): array { }
+
+        /**
+         * Add a breakpoint. A breakpoint whose code is not loaded yet stays unverified until the file is compiled.
+         *
+         * @param array{'kind'?: 'line'|'function'|'functionExit'|'exception', 'file'?: string, 'line'?: int, 'function'?: string, 'exception'?: string, 'condition'?: string, 'hitCondition'?: string, 'coroutineIds'?: array<int>, 'action'?: 'pause'|'log', 'logMessage'?: string, 'maxHits'?: int} $spec
+         * @return array{'id': int, 'verified': bool, 'line': int|null, 'message': string|null}
+         */
+        public static function add(array $spec): array { }
+
+        public static function remove(int $id): bool { }
+
+        public static function clear(): void { }
+
+        /** @return array<array{'id': int, 'verified': bool, 'line': int|null, 'message': string|null, 'kind': string, 'hitCount': int, 'spec': array<string, mixed>}> */
+        public static function list(): array { }
+
+        /**
+         * The handler receives one array: id, reason, coroutineId, file, line, function, hitCount, and logMessage, error or exception when they apply.
+         *
+         * @param null|callable(array<string, mixed>): void $handler
+         */
+        public static function setHitHandler(?callable $handler): void { }
+
+        public static function pause(\Swow\Coroutine $coroutine): bool { }
+
+        public static function resume(\Swow\Coroutine $coroutine): bool { }
+
+        /** @param 'into'|'over'|'out' $mode */
+        public static function step(\Swow\Coroutine $coroutine, string $mode): bool { }
+
+        public static function isPaused(\Swow\Coroutine $coroutine): bool { }
+
+        public static function isPausePending(\Swow\Coroutine $coroutine): bool { }
+
+        /** Ignored coroutines never stop at breakpoints, e.g. the debugger's own coroutines. */
+        public static function ignore(\Swow\Coroutine $coroutine, bool $ignored = true): void { }
+    }
+}
+
+namespace Swow\Debug
+{
+    /**
      * build trace info from `\Swow\Coroutine::getTrace()` returns
      *
      * @see \Swow\Coroutine::getTrace()
