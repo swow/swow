@@ -121,6 +121,7 @@
     },
     "bin": [
         "ext/bin/swow-builder",
-        "lib/dontdie/bin/dontdie"
+        "lib/dontdie/bin/dontdie",
+        "lib/swow-library/bin/sdb"
     ]
 }

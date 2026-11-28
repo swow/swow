@@ -25,7 +25,8 @@
         "swow/psr7-plus": "^1.2"
     },
     "suggest": {
-        "ext-swow": "*"
+        "ext-swow": "*",
+        "psr/log": "To send SDB audit records to a PSR-3 logger as well"
     },
     "autoload": {
         "psr-4": {
@@ -46,5 +47,8 @@
     "config": {
         "process-timeout": 0,
         "sort-packages": true
-    }
+    },
+    "bin": [
+        "bin/sdb"
+    ]
 }

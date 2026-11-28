@@ -16,15 +16,23 @@ require __DIR__ . '/../../autoload.php';
 
 use Swow\Channel;
 use Swow\Coroutine;
-use Swow\Debug\Debugger\Debugger;
+use Swow\Debug\Debugger\DebuggerAgent;
+use Swow\Debug\Debugger\DebuggerAgentConfig;
+use Swow\Debug\Debugger\Transport\TcpTransport;
+use Swow\Debug\Debugger\Transport\UnixSocketTransport;
 
 use function Swow\Sync\waitAll;
 
 if (filter_var(getenv('RUN_ON_EOF_STREAM'), FILTER_VALIDATE_BOOL)) {
-    echo "> telnet 127.0.0.1 33284\n";
-    Debugger::runOnEofStream();
+    // a debugger reachable from other terminals: `php vendor/bin/sdb repl` (Unix socket)
+    // or `php vendor/bin/sdb repl --tcp 127.0.0.1:33284` (loopback TCP)
+    echo "> php vendor/bin/sdb repl --tcp 127.0.0.1:33284\n";
+    DebuggerAgent::start(new DebuggerAgentConfig(
+        transports: [new UnixSocketTransport(), new TcpTransport('127.0.0.1', 33284)],
+    ));
 } else {
-    Debugger::runOnTTY();
+    // a console on this process' own terminal
+    DebuggerAgent::startWithTty();
 }
 
 for ($n = 1; $n <= 3; $n++) {

@@ -17,7 +17,7 @@ namespace Swow\Debug;
 use Closure;
 use Stringable;
 use Swow\Coroutine;
-use Swow\Debug\Debugger\Debugger;
+use Swow\Debug\Debugger\DebuggerAgent;
 use Swow\Utils\FileSystem\IOException;
 use Swow\Utils\Handler;
 use TypeError;
@@ -63,7 +63,8 @@ function registerDeadlockDetectorHandler(): Handler
 {
     return Coroutine::registerDeadlockHandler(static function (): void {
         fwrite(STDERR, 'Deadlock: all coroutines are asleep');
-        Debugger::runOnTTY();
+        // open the debugger console on this terminal so the stuck coroutines can be inspected
+        DebuggerAgent::startWithTty();
     });
 }
 

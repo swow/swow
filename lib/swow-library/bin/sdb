@@ -1,0 +1,35 @@
+#!/usr/bin/env php
+<?php
+
+/**
+ * This file is part of Swow
+ *
+ * @link    https://github.com/swow/swow
+ * @contact twosee <twosee@php.net>
+ *
+ * For the full copyright and license information,
+ * please view the LICENSE file that was distributed with this source code
+ */
+
+declare(strict_types=1);
+
+// SDB client. It needs neither the Swow extension nor the application, e.g.:
+//   kubectl exec <pod> -- php -n vendor/bin/sdb snapshot --all-units --json
+
+(static function (): void {
+    $candidates = [
+        $GLOBALS['_composer_autoload_path'] ?? null, // set by Composer's bin proxy (vendor/bin/sdb)
+        __DIR__ . '/../vendor/autoload.php', // swow-library as the root package
+        __DIR__ . '/../../../vendor/autoload.php', // the swow monorepo
+        __DIR__ . '/../../../autoload.php', // vendor/swow/swow-library/bin/sdb
+        __DIR__ . '/../../../../autoload.php', // vendor/swow/swow/lib/swow-library/bin/sdb
+    ];
+    foreach ($candidates as $candidate) {
+        if (is_string($candidate) && is_file($candidate)) {
+            require $candidate;
+            exit(Swow\Debug\Debugger\Client\Cli::main($_SERVER['argv']));
+        }
+    }
+    fwrite(STDERR, "sdb: unable to find Composer's autoload.php\n");
+    exit(1);
+})();
