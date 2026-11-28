@@ -19,6 +19,7 @@
 #include "swow_coroutine.h"
 
 #include "swow_debug.h"
+#include "swow_breakpoint.h"
 #include "swow_hook.h"
 
 #ifdef SWOW_COROUTINE_MOCK_FIBER_CONTEXT
@@ -619,6 +620,7 @@ SWOW_API void swow_coroutine_switch_executor(swow_coroutine_t *current_s_corouti
     if (target_executor != NULL) {
         swow_coroutine_executor_recover(target_executor);
         swow_coroutine_relink_executor_linked_list_node(target_s_coroutine, target_executor);
+        swow_breakpoint_on_switch_in(target_s_coroutine);
     } else {
         zend_executor_globals *eg = ZEND_GLOBALS_FAST_PTR(executor_globals);
         eg->current_execute_data = NULL; /* make the log stack trace empty */

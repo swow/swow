@@ -21,6 +21,7 @@
 #include "swow_errno.h"
 #include "swow_log.h"
 #include "swow_debug.h"
+#include "swow_breakpoint.h"
 #include "swow_hook.h"
 #include "swow_utils.h"
 #include "swow_defer.h"
@@ -260,6 +261,7 @@ PHP_MINIT_FUNCTION(swow)
         swow_exceptions_module_init,
         swow_shared_object_module_init,
         swow_debug_module_init,
+        swow_breakpoint_module_init,
         swow_util_module_init,
         swow_fs_module_init,
         swow_defer_module_init,
@@ -349,6 +351,7 @@ PHP_MSHUTDOWN_FUNCTION(swow)
         swow_thannel_module_shutdown,
 #endif
         swow_shared_object_module_shutdown,
+        swow_breakpoint_module_shutdown,
         swow_debug_module_shutdown,
         swow_module_shutdown,
     };
@@ -393,6 +396,7 @@ PHP_RINIT_FUNCTION(swow)
         swow_thread_runtime_init,
 #endif
         swow_debug_runtime_init,
+        swow_breakpoint_runtime_init,
         swow_coroutine_runtime_init,
         swow_event_runtime_init,
         swow_socket_runtime_init,
@@ -454,6 +458,7 @@ PHP_RSHUTDOWN_FUNCTION(swow)
 #ifdef SWOW_HAVE_MONGODB
         swow_mongodb_runtime_shutdown,
 #endif
+        swow_breakpoint_runtime_shutdown,
         swow_debug_runtime_shutdown,
         swow_runtime_shutdown,
     };

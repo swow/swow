@@ -405,6 +405,9 @@ EOF
     swow_exception.c \
     swow_debug.c \
     swow_debug_sampler.c \
+    swow_breakpoint.c \
+    swow_breakpoint_trap.c \
+    swow_breakpoint_expr.c \
     swow_utils.c \
     swow_hook.c \
     swow_defer.c \
