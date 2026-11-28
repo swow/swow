@@ -931,6 +931,16 @@ static int swow_stream_enable_crypto(php_stream *stream,
         if (GET_VER_OPT("verify_peer_name")) {
             options.verify_peer_name = zend_is_true(val) ? cat_true : cat_false;
         }
+        /* the defaults name a host by its common name and let a wildcard fill
+         * part of the left-most label, as the PHP stream layer does */
+        bool allow_common_name = true;
+        bool strict_wildcard = false;
+        if (GET_VER_OPT("peer_name_allow_cn")) {
+            allow_common_name = zend_is_true(val);
+        }
+        if (GET_VER_OPT("peer_name_strict_wildcard")) {
+            strict_wildcard = zend_is_true(val);
+        }
         if (GET_VER_OPT("allow_self_signed")) {
             options.allow_self_signed = zend_is_true(val) ? cat_true : cat_false;
         }
@@ -1006,6 +1016,9 @@ static int swow_stream_enable_crypto(php_stream *stream,
                 }
             }
         }
+        options.peer_name_check_flags =
+            (allow_common_name ? CAT_SSL_CHECK_HOST_FLAG_ALLOW_COMMON_NAME : 0) |
+            (strict_wildcard ? CAT_SSL_CHECK_HOST_FLAG_STRICT_WILDCARD : 0);
         /*
          * this is confusing, but php will regard
          * STREAM_CRYPTO_METHOD_TLSv1_0 | STREAM_CRYPTO_METHOD_TLSv1_2

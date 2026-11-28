@@ -637,10 +637,16 @@ static PHP_METHOD(Swow_Socket, enableCrypto)
 
     cat_socket_crypto_options_init(&options, is_client);
     options.load_ca = swow_load_stream_cafile;
+    /* the defaults name a host by its common name and let a wildcard fill part
+     * of the left-most label, as the PHP stream layer does */
+    bool allow_common_name = true;
+    bool strict_wildcard = false;
     if (options_array != NULL) {
         swow_hash_str_fetch_bool_field(options_array, "verify_peer", options.verify_peer);
         swow_hash_str_fetch_bool_field(options_array, "verify_peer_name", options.verify_peer_name);
         swow_hash_str_fetch_bool_field(options_array, "allow_self_signed", options.allow_self_signed);
+        swow_hash_str_fetch_bool_field(options_array, "peer_name_allow_cn", allow_common_name);
+        swow_hash_str_fetch_bool_field(options_array, "peer_name_strict_wildcard", strict_wildcard);
         swow_hash_str_fetch_int(options_array, "verify_depth", &options.verify_depth);
         swow_hash_str_fetch_str(options_array, "ca_file", &options.ca_file);
         swow_hash_str_fetch_str(options_array, "ca_path", &options.ca_path);
@@ -682,6 +688,9 @@ static PHP_METHOD(Swow_Socket, enableCrypto)
         }
 #endif // CAT_SSL_HAVE_TLS_SNI
     }
+    options.peer_name_check_flags =
+        (allow_common_name ? CAT_SSL_CHECK_HOST_FLAG_ALLOW_COMMON_NAME : 0) |
+        (strict_wildcard ? CAT_SSL_CHECK_HOST_FLAG_STRICT_WILDCARD : 0);
 
     ret = cat_socket_enable_crypto(socket, &options);
 
