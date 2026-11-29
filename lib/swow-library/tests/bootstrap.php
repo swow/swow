@@ -41,6 +41,28 @@ namespace Swow\TestUtils {
         return substr($random, 0, $length);
     }
 
+    /**
+     * A connected socket pair.
+     *
+     * AF_UNIX is not available on Windows, where stream_socket_pair() fails with
+     * WSAEOPNOTSUPP for it, so the pair uses the loopback family there.
+     *
+     * @return array{resource, resource}
+     */
+    function createSocketPair(): array
+    {
+        $pair = stream_socket_pair(
+            \PHP_OS_FAMILY === 'Windows' ? \STREAM_PF_INET : \STREAM_PF_UNIX,
+            \STREAM_SOCK_STREAM,
+            \STREAM_IPPROTO_IP,
+        );
+        if ($pair === false) {
+            throw new \RuntimeException('Unable to create a socket pair');
+        }
+
+        return $pair;
+    }
+
     final class Testing
     {
         public const PRESSURE_DEBUG = 0;

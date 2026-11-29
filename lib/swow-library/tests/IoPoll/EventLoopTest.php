@@ -25,11 +25,7 @@ use function count;
 use function fwrite;
 use function microtime;
 use function msleep;
-use function stream_socket_pair;
-
-use const STREAM_IPPROTO_IP;
-use const STREAM_PF_UNIX;
-use const STREAM_SOCK_STREAM;
+use function Swow\TestUtils\createSocketPair;
 
 /**
  * Mirrors how an asynchronous framework drives its event loop on top of Io\Poll.
@@ -56,7 +52,7 @@ final class EventLoopTest extends TestCase
             }
         });
 
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $context->add(new StreamPollHandle($read), [Event::Read], null);
 
@@ -74,7 +70,7 @@ final class EventLoopTest extends TestCase
      */
     public function testReadableStreamWakesTheLoop(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $watcher = $context->add(new StreamPollHandle($read), [Event::Read], 'reader');
 
@@ -97,7 +93,7 @@ final class EventLoopTest extends TestCase
      */
     public function testTimersFireWhileTheLoopWaits(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $context->add(new StreamPollHandle($read), [Event::Read], null);
 
@@ -120,7 +116,7 @@ final class EventLoopTest extends TestCase
      */
     public function testSeveralWaitersShareOneContext(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $context->add(new StreamPollHandle($read), [Event::Read], null);
 
@@ -147,7 +143,7 @@ final class EventLoopTest extends TestCase
      */
     public function testLoopSurvivesAKilledWaiter(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $context->add(new StreamPollHandle($read), [Event::Read], null);
 
@@ -174,8 +170,8 @@ final class EventLoopTest extends TestCase
      */
     public function testWatcherAddedDuringWaitIsPolled(): void
     {
-        [$read, $readPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-        [$lateRead, $lateWrite] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $readPeer] = createSocketPair();
+        [$lateRead, $lateWrite] = createSocketPair();
         $context = new Context();
         $context->add(new StreamPollHandle($read), [Event::Read], 'early');
 
@@ -200,7 +196,7 @@ final class EventLoopTest extends TestCase
      */
     public function testRepollsKeepTheOriginalDeadline(): void
     {
-        [$read, $readPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $readPeer] = createSocketPair();
         $context = new Context();
         $context->add(new StreamPollHandle($read), [Event::Read], null);
 
@@ -208,7 +204,7 @@ final class EventLoopTest extends TestCase
         Coroutine::run(static function () use ($context, &$kept): void {
             for ($i = 0; $i < 4; $i++) {
                 msleep(40);
-                $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+                $pair = createSocketPair();
                 $context->add(new StreamPollHandle($pair[0]), [Event::Read], null);
                 $kept[] = $pair;
             }
@@ -230,7 +226,7 @@ final class EventLoopTest extends TestCase
      */
     public function testWatcherRemovedDuringWaitWakesIt(): void
     {
-        [$read, $readPeer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $readPeer] = createSocketPair();
         $context = new Context();
         $watcher = $context->add(new StreamPollHandle($read), [Event::Read], null);
 

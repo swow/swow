@@ -26,11 +26,7 @@ use function array_map;
 use function fread;
 use function fwrite;
 use function msleep;
-use function stream_socket_pair;
-
-use const STREAM_IPPROTO_IP;
-use const STREAM_PF_UNIX;
-use const STREAM_SOCK_STREAM;
+use function Swow\TestUtils\createSocketPair;
 
 /**
  * Covers loop dispatch when several streams and several contexts are in use.
@@ -47,9 +43,9 @@ final class ConcurrencyTest extends TestCase
      */
     public function testSeveralStreamsDispatchToTheirWatchers(): void
     {
-        [$readA, $writeA] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-        [$readB, $writeB] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-        [$readC, $writeC] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$readA, $writeA] = createSocketPair();
+        [$readB, $writeB] = createSocketPair();
+        [$readC, $writeC] = createSocketPair();
 
         $context = new Context();
         $watcherA = $context->add(new StreamPollHandle($readA), [Event::Read], 'a');
@@ -91,8 +87,8 @@ final class ConcurrencyTest extends TestCase
      */
     public function testTwoContextsPollIndependently(): void
     {
-        [$readA, $writeA] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-        [$readB, $writeB] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$readA, $writeA] = createSocketPair();
+        [$readB, $writeB] = createSocketPair();
 
         $contextA = new Context();
         $contextB = new Context();

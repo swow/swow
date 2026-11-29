@@ -26,15 +26,14 @@ use function fclose;
 use function feof;
 use function fread;
 use function fwrite;
+use function in_array;
 use function msleep;
 use function stream_socket_client;
-use function stream_socket_pair;
+use function Swow\TestUtils\createSocketPair;
 
+use const PHP_OS_FAMILY;
 use const STREAM_CLIENT_ASYNC_CONNECT;
 use const STREAM_CLIENT_CONNECT;
-use const STREAM_IPPROTO_IP;
-use const STREAM_PF_UNIX;
-use const STREAM_SOCK_STREAM;
 
 /**
  * Covers how a framework maps its watcher registry onto Io\Poll watchers.
@@ -51,7 +50,7 @@ final class WatcherTest extends TestCase
      */
     public function testWritableStreamIsReported(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $watcher = $context->add(new StreamPollHandle($write), [Event::Write], 'writer');
 
@@ -66,12 +65,15 @@ final class WatcherTest extends TestCase
     }
 
     /**
-     * A failed non-blocking connect is reported as an error, not as writability.
+     * A failed non-blocking connect ends the watcher.
      *
-     * The driver has to treat Error and HangUp as an abort of the watcher,
-     * otherwise the socket would be polled as ready for writing again and again.
+     * epoll reports EPOLLERR for the socket, so the watcher sees Error. The
+     * Windows AFD poll reports neither an error nor a disconnect for a
+     * connection that was refused, so only Write arrives there. Either way the
+     * driver must retire the watcher instead of polling it for writability
+     * again and again.
      */
-    public function testFailedConnectReportsError(): void
+    public function testFailedConnectEndsTheWatcher(): void
     {
         $errno = $errstr = null;
         $refused = @stream_socket_client('127.0.0.1:1', $errno, $errstr, 1);
@@ -98,7 +100,15 @@ final class WatcherTest extends TestCase
 
         $this->assertCount(1, $watchers);
         $this->assertSame($watcher, $watchers[0]);
-        $this->assertTrue($watchers[0]->hasTriggered(Event::Error));
+        if (in_array(PHP_OS_FAMILY, ['Linux', 'BSD', 'Solaris'], true)) {
+            /* epoll, and the poll behind the BSDs and Solaris, carry the
+             * connection error for the descriptor */
+            $this->assertTrue($watchers[0]->hasTriggered(Event::Error));
+        } else {
+            /* kqueue reports the refused connection as writable and never sets
+             * its error flag, and the Windows AFD poll has no error state at all */
+            $this->assertTrue($watchers[0]->hasTriggered(Event::Write));
+        }
 
         $watcher->remove();
     }
@@ -109,7 +119,7 @@ final class WatcherTest extends TestCase
      */
     public function testPeerCloseReportsHangUp(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $watcher = $context->add(new StreamPollHandle($read), [Event::Read], 'reader');
 
@@ -132,7 +142,7 @@ final class WatcherTest extends TestCase
      */
     public function testRemovedWatcherStopsBeingReported(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $watcher = $context->add(new StreamPollHandle($read), [Event::Read], 'removed');
 
@@ -160,7 +170,7 @@ final class WatcherTest extends TestCase
      */
     public function testModifyEventsSwitchesInterest(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         $watcher = $context->add(new StreamPollHandle($read), [Event::Read], 'switch');
 
@@ -194,7 +204,7 @@ final class WatcherTest extends TestCase
      */
     public function testOneShotWatcherIsDisarmedAfterTrigger(): void
     {
-        [$read, $write] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+        [$read, $write] = createSocketPair();
         $context = new Context();
         try {
             $watcher = $context->add(new StreamPollHandle($read), [Event::Read, Event::OneShot], 'once');
