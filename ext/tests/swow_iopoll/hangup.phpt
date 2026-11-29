@@ -80,12 +80,16 @@ $write_actual = explode('|', triggered_write(
 echo 'write_matches=' . ($write_actual === $write_expected ? 'yes' : 'no: ' . implode('|', $write_actual))
     . "\n";
 
-/* A close over unread data makes the peer send RST instead of FIN, and every
- * platform then loses the disconnect. epoll reports EPOLLERR, which
- * cat_poll_callback() turns into POLLERR alone. The Windows AFD poll reports
- * neither the disconnect nor an error. A plain write readiness is all that is
- * left, so the watcher cannot tell this close from an ordinary writable socket */
-$reset_expected = PHP_OS_FAMILY === 'Windows' ? ['Write'] : ['Error'];
+/* A close over unread data makes the peer send RST instead of FIN, and the
+ * disconnect is lost on every platform. epoll reports EPOLLERR, which
+ * cat_poll_callback() turns into POLLERR alone, so the watcher sees Error.
+ * kqueue adds POLLERR only for EV_ERROR, and a reset sets neither EV_EOF nor
+ * EV_ERROR on its write filter, so the watcher sees Write. The Windows AFD poll
+ * reports neither the disconnect nor an error either, which leaves Write. Both
+ * of those cannot tell this close from an ordinary writable socket */
+$reset_expected = in_array(PHP_OS_FAMILY, ['Linux', 'BSD', 'Solaris'], true)
+    ? ['Error']
+    : ['Write'];
 $reset_actual = explode('|', triggered_write(
     [Io\Poll\Event::Write],
     static fn($peer) => fclose($peer),
