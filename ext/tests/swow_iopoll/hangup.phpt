@@ -46,11 +46,14 @@ echo 'read_hangup_half=' . triggered(
 
 /* Report the triggered events of a watcher on the sending end after the peer
  * closes all or part of its side */
-function triggered_write(array $events, callable $closePeer): string
+function triggered_write(array $events, callable $closePeer, bool $writeFirst = false): string
 {
     [$read, $write] = createSocketPair();
     $context = new Io\Poll\Context();
     $context->add(new StreamPollHandle($write), $events, 'writer');
+    if ($writeFirst) {
+        fwrite($write, 'x');
+    }
     $closePeer($read);
     $reported = $context->wait(Time\Duration::fromMilliseconds(200), 4);
     $names = [];
@@ -64,16 +67,30 @@ function triggered_write(array $events, callable $closePeer): string
     return implode('|', $names);
 }
 
-/* The write direction only reports HangUp where the loop backend can see the
- * peer close on that filter. epoll delivers it for the descriptor regardless of
- * the requested direction, kqueue reports EV_EOF only on its read filter, and
- * the select() the loop uses on Windows carries no such state. FIXME: libcat
- * could watch the read filter of a write watcher to recover it */
-$write_expected = PHP_OS_FAMILY === 'Linux' ? ['HangUp', 'Write'] : ['Write'];
+/* A normal peer close: epoll and the Windows AFD poll both report the disconnect
+ * on the write filter, so the watcher sees HangUp. kqueue reports EV_EOF only on
+ * its read filter, so macOS and the BSDs never see it. FIXME: libcat could watch
+ * the read filter of a write watcher to recover it there */
+$write_expected = in_array(PHP_OS_FAMILY, ['Linux', 'Windows'], true)
+    ? ['HangUp', 'Write']
+    : ['Write'];
 $write_actual = explode('|', triggered_write(
     [Io\Poll\Event::Write],
     static fn($peer) => fclose($peer)));
 echo 'write_matches=' . ($write_actual === $write_expected ? 'yes' : 'no: ' . implode('|', $write_actual))
+    . "\n";
+
+/* A close over unread data makes the peer send RST instead of FIN, and every
+ * platform then loses the disconnect. epoll reports EPOLLERR, which
+ * cat_poll_callback() turns into POLLERR alone. The Windows AFD poll reports
+ * neither the disconnect nor an error. A plain write readiness is all that is
+ * left, so the watcher cannot tell this close from an ordinary writable socket */
+$reset_expected = PHP_OS_FAMILY === 'Windows' ? ['Write'] : ['Error'];
+$reset_actual = explode('|', triggered_write(
+    [Io\Poll\Event::Write],
+    static fn($peer) => fclose($peer),
+    true));
+echo 'write_over_unread_data=' . ($reset_actual === $reset_expected ? 'yes' : 'no: ' . implode('|', $reset_actual))
     . "\n";
 
 ?>
@@ -82,3 +99,4 @@ read_only_full=HangUp|Read
 read_hangup_full=HangUp|Read|ReadHangUp
 read_hangup_half=HangUp|Read|ReadHangUp
 write_matches=yes
+write_over_unread_data=yes
