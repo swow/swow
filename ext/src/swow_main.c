@@ -402,6 +402,7 @@ PHP_RINIT_FUNCTION(swow)
         swow_debug_runtime_init,
         swow_coroutine_runtime_init,
         swow_event_runtime_init,
+        swow_signal_runtime_init,
         swow_socket_runtime_init,
         swow_dns_runtime_init,
         swow_stream_runtime_init,
@@ -458,6 +459,8 @@ PHP_RSHUTDOWN_FUNCTION(swow)
 #ifdef ZTS
         swow_thread_runtime_shutdown,
 #endif
+        /* shutdowns run in the reverse order of the inits above */
+        swow_signal_runtime_shutdown,
         swow_event_runtime_shutdown,
         swow_coroutine_runtime_shutdown,
 #ifdef SWOW_HAVE_MONGODB

@@ -34,6 +34,13 @@ extern SWOW_API zend_class_entry *swow_signal_exception_ce;
 
 zend_result swow_signal_module_init(INIT_FUNC_ARGS);
 
+zend_result swow_signal_runtime_init(INIT_FUNC_ARGS);
+
+zend_result swow_signal_runtime_shutdown(SHUTDOWN_FUNC_ARGS);
+
+/* Called by the fork hook in the child, after the event loop was forked */
+void swow_signal_interrupt_after_fork_child(void);
+
 #ifdef __cplusplus
 }
 #endif

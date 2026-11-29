@@ -116,7 +116,14 @@ static PHP_METHOD(Swow_Sync_WaitReference, wait)
     }
 
     s_wr->s_coroutine = swow_coroutine_get_current();
-    ret = cat_time_wait(timeout);
+    /* A signal ends the wait so that the handler is not held back, and the
+     * caller cannot wait again: the reference was released above. Stay in the
+     * wait instead, and take the interrupt out of the timeout it shares */
+    CAT_TIME_WAIT_START() {
+        do {
+            ret = cat_time_wait_ex(timeout, CAT_TIME_FLAG_INTERRUPTIBLE);
+        } while (!ret && cat_get_last_error_code() == CAT_EINTR);
+    } CAT_TIME_WAIT_END(timeout);
     s_wr->s_coroutine = NULL;
 
     if (UNEXPECTED(!ret)) {

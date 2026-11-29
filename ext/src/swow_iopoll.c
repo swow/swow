@@ -63,6 +63,9 @@ typedef enum swow_iopoll_backend_e {
 } swow_iopoll_backend_t;
 #define SWOW_IOPOLL_BACKEND_COUNT 7
 
+/* Io\Poll\PollException error codes, kept in step with the constants below */
+#define SWOW_IOPOLL_ERROR_INTERRUPTED 7
+
 static zend_class_entry *swow_iopoll_io_exception_ce;
 static zend_class_entry *swow_iopoll_context_ce;
 static zend_class_entry *swow_iopoll_watcher_ce;
@@ -818,6 +821,8 @@ static PHP_METHOD(Io_Poll_Context, wait)
     cat_nfds_t nfds = 0;
     zval *zv;
     int ret;
+    /* the error of the wait itself, read before another coroutine can run */
+    cat_errno_t wait_error = 0;
 
     ZEND_PARSE_PARAMETERS_START(0, 2)
         Z_PARAM_OPTIONAL
@@ -861,7 +866,7 @@ static PHP_METHOD(Io_Poll_Context, wait)
                 RETURN_THROWS();
             }
             cat_queue_push_back(&context->waiters, waiter);
-            wait_ret = cat_time_wait(timeout_ms);
+            wait_ret = cat_time_wait_ex(timeout_ms, CAT_TIME_FLAG_INTERRUPTIBLE);
             cat_queue_remove(waiter);
 
             /* a killed or thrown coroutine resumes here with an exception
@@ -870,6 +875,13 @@ static PHP_METHOD(Io_Poll_Context, wait)
                 return;
             }
             if (UNEXPECTED(!wait_ret)) {
+                if (cat_get_last_error_code() == CAT_EINTR) {
+                    /* the queued wait ended early, and the caller reports the
+                     * interrupt the way the core does */
+                    zend_throw_exception_ex(swow_iopoll_failed_wait_ce,
+                        SWOW_IOPOLL_ERROR_INTERRUPTED, "Poll wait failed");
+                    RETURN_THROWS();
+                }
                 /* the timeout counts from the call, so a queued waiter can
                  * expire before it ever owns the context */
                 array_init(return_value);
@@ -938,8 +950,17 @@ static PHP_METHOD(Io_Poll_Context, wait)
             ret = cat_poll(fds, nfds, wait_ms);
         } else {
             /* nothing is watched, so only the timeout applies */
-            cat_ret_t delay_ret = cat_time_delay(wait_ms);
+            cat_ret_t delay_ret = cat_time_delay_ex(wait_ms, CAT_TIME_FLAG_INTERRUPTIBLE);
             ret = delay_ret == CAT_RET_ERROR ? -1 : 0;
+        }
+        /* the error has to be read here: releasing the context below resumes the
+         * next waiter, which may set an error of its own */
+        wait_error = ret < 0 ? cat_get_last_error_code() : 0;
+
+        /* A signal ends the wait, so drop the round instead of polling again:
+         * the notification byte was drained and would not come a second time */
+        if (wait_error == CAT_EINTR) {
+            break;
         }
 
         /* the wait was resumed because the watched set changed, not because of
@@ -972,6 +993,12 @@ static PHP_METHOD(Io_Poll_Context, wait)
             efree(watchers);
         }
         swow_iopoll_context_release(context);
+        if (wait_error == CAT_EINTR) {
+            /* the core reports an interrupted wait with this code and message */
+            zend_throw_exception_ex(swow_iopoll_failed_wait_ce,
+                SWOW_IOPOLL_ERROR_INTERRUPTED, "Poll wait failed");
+            RETURN_THROWS();
+        }
         swow_iopoll_throw(swow_iopoll_failed_wait_ce, "Poll wait failed");
         RETURN_THROWS();
     }

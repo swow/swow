@@ -43,7 +43,10 @@ static PHP_FUNCTION(swow_sleep)
         RETURN_THROWS();
     }
 
-    RETURN_LONG(cat_time_sleep(seconds));
+    /* an interrupt ends the sleep early and reports the seconds left, as the
+     * native sleep() does */
+    RETURN_LONG((zend_long) (cat_time_msleep_ex((uint64_t) seconds * 1000,
+        CAT_TIME_FLAG_INTERRUPTIBLE) / 1000));
 }
 /* }}} */
 
@@ -66,7 +69,9 @@ static PHP_FUNCTION(swow_msleep)
         RETURN_THROWS();
     }
 
-    RETURN_LONG(cat_time_msleep((uint64_t) milli_seconds));
+    /* an interrupt ends the sleep early and reports the milliseconds left, as
+     * sleep() reports the seconds left */
+    RETURN_LONG(cat_time_msleep_ex((uint64_t) milli_seconds, CAT_TIME_FLAG_INTERRUPTIBLE));
 }
 /* }}} */
 
@@ -89,7 +94,9 @@ static PHP_FUNCTION(swow_usleep)
         RETURN_THROWS();
     }
 
-    (void) cat_time_usleep((unsigned int) micro_seconds);
+    /* an interrupt ends the sleep early; usleep() reports nothing either way */
+    cat_msec_t msec = (cat_msec_t) micro_seconds / 1000 + (micro_seconds % 1000 != 0);
+    (void) cat_time_msleep_ex(msec, CAT_TIME_FLAG_INTERRUPTIBLE);
 }
 /* }}} */
 
@@ -103,7 +110,6 @@ ZEND_END_ARG_INFO()
 static PHP_FUNCTION(swow_nanosleep)
 {
     zend_long tv_sec, tv_nsec;
-    struct cat_timespec php_req, php_rem;
 
     ZEND_PARSE_PARAMETERS_START(2, 2)
         Z_PARAM_LONG(tv_sec)
@@ -114,24 +120,23 @@ static PHP_FUNCTION(swow_nanosleep)
         zend_argument_value_error(1, "must be greater than or equal to 0");
         RETURN_THROWS();
     }
-    if (tv_nsec < 0) {
-        zend_argument_value_error(2, "must be greater than or equal to 0");
+    if (tv_nsec < 0 || tv_nsec > 999999999) {
+        zend_argument_value_error(2, "must be between 0 and 999999999");
         RETURN_THROWS();
     }
 
-    php_req.tv_sec = (time_t) tv_sec;
-    php_req.tv_nsec = (long) tv_nsec;
-    if (cat_time_nanosleep((const struct cat_timespec *)&php_req, &php_rem) == 0) {
+    /* Round the request up to the timer tick, as cat_time_nanosleep() does, and
+     * report the rest the way nanosleep(2) reports it */
+    cat_msec_t msec = (cat_msec_t) tv_sec * 1000 + (cat_msec_t) tv_nsec / (1000 * 1000) +
+        (tv_nsec % (1000 * 1000) != 0);
+    cat_msec_t left = cat_time_msleep_ex(msec, CAT_TIME_FLAG_INTERRUPTIBLE);
+
+    if (left == 0) {
         RETURN_TRUE;
-    } else if (cat_get_last_error_code() == CAT_ECANCELED)  {
-        array_init(return_value);
-        add_assoc_long_ex(return_value, ZEND_STRL("seconds"), php_rem.tv_sec);
-        add_assoc_long_ex(return_value, ZEND_STRL("nanoseconds"), php_rem.tv_nsec);
-        return;
-    } else if (cat_get_last_error_code() == CAT_EINVAL) {
-        zend_value_error("Nanoseconds was not in the range 0 to 999 999 999 or seconds was negative");
-        RETURN_THROWS();
     }
+    array_init(return_value);
+    add_assoc_long_ex(return_value, ZEND_STRL("seconds"), (zend_long) (left / 1000));
+    add_assoc_long_ex(return_value, ZEND_STRL("nanoseconds"), (zend_long) (left % 1000) * 1000 * 1000);
 }
 /* }}} */
 

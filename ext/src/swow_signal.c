@@ -18,6 +18,296 @@
 
 #include "swow_signal.h"
 
+#ifndef PHP_WIN32
+
+#include "cat_interrupt.h"
+
+/* The descriptor pair that turns a signal into a readable event. libcat drains
+ * the read end, so this side only writes and no handler ever reads. A signal
+ * disposition and the pcntl table are process wide, so every runtime of the
+ * process shares the pair: the first one creates it and the last one closes it */
+static int swow_signal_interrupt_read_fd = -1;
+/* the write end is read inside a signal handler, so it is an atomic integer */
+static volatile sig_atomic_t swow_signal_interrupt_write_fd = -1;
+static unsigned int swow_signal_interrupt_users;
+/* the table below is process wide as well, so the pair and the wrappers move
+ * together under one lock */
+static uv_mutex_t swow_signal_lock;
+
+/* The action that pcntl installed for a signal, called after the notification
+ * byte is written. A signal without an entry is not wrapped */
+static struct sigaction swow_signal_handlers[NSIG];
+static bool swow_signal_wrapped[NSIG];
+
+static zif_handler original_pcntl_signal = (zif_handler) -1;
+
+static void swow_signal_interrupt_write(int signo)
+{
+    /* A failed write must not change the errno of the interrupted code */
+    int saved_errno = errno;
+    int fd = (int) swow_signal_interrupt_write_fd;
+    char byte = (char) signo;
+
+    if (fd >= 0) {
+        /* A full pair loses the notification, and the handler still runs. The
+         * peer can be gone, which must not raise SIGPIPE */
+#ifdef MSG_NOSIGNAL
+        ssize_t ignored = send(fd, &byte, 1, MSG_NOSIGNAL);
+#else
+        ssize_t ignored = write(fd, &byte, 1);
+#endif
+        (void) ignored;
+    }
+    errno = saved_errno;
+}
+
+static void swow_signal_interrupt_handler(int signo, siginfo_t *info, void *context)
+{
+    struct sigaction *handler = &swow_signal_handlers[signo];
+
+    swow_signal_interrupt_write(signo);
+
+    if (handler->sa_flags & SA_SIGINFO) {
+        if (handler->sa_sigaction != NULL) {
+            handler->sa_sigaction(signo, info, context);
+        }
+        return;
+    }
+    if (handler->sa_handler != SIG_DFL && handler->sa_handler != SIG_IGN) {
+        handler->sa_handler(signo);
+    }
+}
+
+/* The caller holds swow_signal_lock */
+static zend_result swow_signal_interrupt_create(void)
+{
+    int fds[2];
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        return FAILURE;
+    }
+    /* The writer must never block a handler, and the pair must not leak into an
+     * exec'd program */
+    if (fcntl(fds[1], F_SETFL, O_NONBLOCK) != 0 ||
+        fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return FAILURE;
+    }
+    swow_signal_interrupt_read_fd = fds[0];
+    swow_signal_interrupt_write_fd = fds[1];
+    return SUCCESS;
+}
+
+/* Watch the pair on the current runtime. Repeating it against the same
+ * descriptor only re-arms the watcher that is already there */
+static zend_result swow_signal_interrupt_arm(void)
+{
+    if (!cat_interrupt_source_set(swow_signal_interrupt_read_fd)) {
+        return FAILURE;
+    }
+    return SUCCESS;
+}
+
+/* The caller holds swow_signal_lock */
+static zend_result swow_signal_interrupt_ensure(void)
+{
+    if (swow_signal_interrupt_read_fd < 0 && swow_signal_interrupt_create() != SUCCESS) {
+        return FAILURE;
+    }
+    return swow_signal_interrupt_arm();
+}
+
+/* Chain the wrapper in front of the handler that pcntl just installed. The
+ * wrapper copies the action, so it keeps the restart flag and the mask */
+static void swow_signal_wrap(int signo)
+{
+    struct sigaction current;
+    struct sigaction wrapper;
+    bool armed;
+
+    uv_mutex_lock(&swow_signal_lock);
+    /* The source is armed on the first handler that needs it: a program that
+     * never installs one keeps the loop free to report a deadlock */
+    armed = swow_signal_interrupt_ensure() == SUCCESS;
+    if (!armed) {
+        uv_mutex_unlock(&swow_signal_lock);
+        php_error_docref(NULL, E_WARNING,
+            "Unable to arm the signal interrupt source, waits will not end early");
+        return;
+    }
+    if (sigaction(signo, NULL, &current) != 0) {
+        uv_mutex_unlock(&swow_signal_lock);
+        return;
+    }
+    swow_signal_handlers[signo] = current;
+
+    wrapper = current;
+    wrapper.sa_flags |= SA_SIGINFO;
+    wrapper.sa_sigaction = swow_signal_interrupt_handler;
+    if (sigaction(signo, &wrapper, NULL) == 0) {
+        swow_signal_wrapped[signo] = true;
+    }
+    uv_mutex_unlock(&swow_signal_lock);
+}
+
+/* Restore the action that the wrap replaced, and only while the wrapper still
+ * sits there: another part of the process may have replaced it since */
+static void swow_signal_unwrap(int signo)
+{
+    struct sigaction current;
+
+    if (!swow_signal_wrapped[signo]) {
+        return;
+    }
+    swow_signal_wrapped[signo] = false;
+    if (sigaction(signo, NULL, &current) != 0) {
+        return;
+    }
+    if (!(current.sa_flags & SA_SIGINFO) || current.sa_sigaction != swow_signal_interrupt_handler) {
+        return;
+    }
+    sigaction(signo, &swow_signal_handlers[signo], NULL);
+}
+
+static PHP_FUNCTION(swow_pcntl_signal)
+{
+    zend_long signo;
+
+    /* The original call installs the core handler; the wrapper is chained in
+     * front of it afterwards. The arguments stay untouched */
+    original_pcntl_signal(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+
+    if (UNEXPECTED(EG(exception) != NULL)) {
+        RETURN_THROWS();
+    }
+    if (Z_TYPE_P(return_value) != IS_TRUE) {
+        return;
+    }
+
+    /* the frame holds what the caller passed, and a weak mode call accepts a
+     * numeric string or a float for the signal */
+    signo = zval_get_long(ZEND_CALL_ARG(execute_data, 1));
+    if (signo < 1 || signo >= NSIG) {
+        return;
+    }
+
+    if (Z_TYPE_P(ZEND_CALL_ARG(execute_data, 2)) == IS_LONG) {
+        /* pcntl just installed SIG_DFL or SIG_IGN, and that disposition has to
+         * stay: only stop writing the notification byte */
+        swow_signal_wrapped[signo] = false;
+    } else {
+        swow_signal_wrap(signo);
+    }
+}
+
+/* The child inherits the pair that the parent's loop reads, so a write there
+ * would wake the parent. Give the child its own pair; the installed wrappers
+ * look the write end up again on every call */
+void swow_signal_interrupt_after_fork_child(void)
+{
+    int old_read;
+    int old_write;
+
+    uv_mutex_lock(&swow_signal_lock);
+    old_read = swow_signal_interrupt_read_fd;
+    old_write = (int) swow_signal_interrupt_write_fd;
+    if (old_read < 0) {
+        uv_mutex_unlock(&swow_signal_lock);
+        return;
+    }
+    /* forget the parent's pair before anything can write to it */
+    swow_signal_interrupt_write_fd = -1;
+    swow_signal_interrupt_read_fd = -1;
+    if (swow_signal_interrupt_create() != SUCCESS || swow_signal_interrupt_arm() != SUCCESS) {
+        /* the wrappers now write to no descriptor, which costs the notification
+         * but keeps the core handler running */
+        php_error_docref(NULL, E_WARNING, "Unable to rearm the signal interrupt source after fork");
+    }
+    uv_mutex_unlock(&swow_signal_lock);
+
+    close(old_write);
+    close(old_read);
+}
+
+zend_result swow_signal_runtime_init(INIT_FUNC_ARGS)
+{
+    uv_mutex_lock(&swow_signal_lock);
+    swow_signal_interrupt_users++;
+    /* a runtime that starts after the first handler was installed watches the
+     * pair that is already there */
+    if (swow_signal_interrupt_read_fd >= 0) {
+        swow_signal_interrupt_arm();
+    }
+    uv_mutex_unlock(&swow_signal_lock);
+
+    if (original_pcntl_signal == (zif_handler) -1) {
+        zend_function *pcntl_signal_function =
+            (zend_function *) zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("pcntl_signal"));
+        if (pcntl_signal_function != NULL && pcntl_signal_function->type == ZEND_INTERNAL_FUNCTION) {
+            original_pcntl_signal = pcntl_signal_function->internal_function.handler;
+            pcntl_signal_function->internal_function.handler = PHP_FN(swow_pcntl_signal);
+        }
+    }
+
+    return SUCCESS;
+}
+
+zend_result swow_signal_runtime_shutdown(SHUTDOWN_FUNC_ARGS)
+{
+    int signo;
+
+    uv_mutex_lock(&swow_signal_lock);
+    if (swow_signal_interrupt_users > 1) {
+        /* another runtime still uses the pair and the wrappers */
+        swow_signal_interrupt_users--;
+        uv_mutex_unlock(&swow_signal_lock);
+        return SUCCESS;
+    }
+    swow_signal_interrupt_users = 0;
+
+    for (signo = 1; signo < NSIG; signo++) {
+        swow_signal_unwrap(signo);
+    }
+
+    /* Stop the watcher before its descriptor goes away, and do it without
+     * interrupting: the runtime is shutting down, so no waiter has to end
+     * early. The event runtime closes the watcher again, which is a no-op */
+    cat_interrupt_poll_close();
+
+    if (swow_signal_interrupt_read_fd >= 0) {
+        close((int) swow_signal_interrupt_write_fd);
+        close(swow_signal_interrupt_read_fd);
+        swow_signal_interrupt_write_fd = -1;
+        swow_signal_interrupt_read_fd = -1;
+    }
+    uv_mutex_unlock(&swow_signal_lock);
+
+    return SUCCESS;
+}
+
+#else /* PHP_WIN32 */
+
+/* Windows has no pcntl, so no handler can be delayed by a wait, and libuv only
+ * reports console events. The runtime keeps the same entry points */
+
+void swow_signal_interrupt_after_fork_child(void)
+{
+}
+
+zend_result swow_signal_runtime_init(INIT_FUNC_ARGS)
+{
+    return SUCCESS;
+}
+
+zend_result swow_signal_runtime_shutdown(SHUTDOWN_FUNC_ARGS)
+{
+    return SUCCESS;
+}
+
+#endif /* PHP_WIN32 */
+
 SWOW_API zend_class_entry *swow_signal_ce;
 
 SWOW_API zend_class_entry *swow_signal_exception_ce;
@@ -79,6 +369,13 @@ static const zend_function_entry swow_signal_methods[] = {
 
 zend_result swow_signal_module_init(INIT_FUNC_ARGS)
 {
+#ifndef PHP_WIN32
+    /* one lock for every runtime of the process, created once in module init */
+    if (uv_mutex_init(&swow_signal_lock) != 0) {
+        return FAILURE;
+    }
+#endif
+
     swow_signal_ce = swow_register_internal_class(
         "Swow\\Signal", NULL, swow_signal_methods,
         NULL, NULL, cat_false, cat_false,

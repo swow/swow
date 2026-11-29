@@ -21,6 +21,7 @@
 #include "swow_defer.h"
 #include "swow_coroutine.h"
 #include "swow_debug.h"
+#include "swow_signal.h"
 
 static cat_bool_t swow_event_scheduler_run(void)
 {
@@ -79,10 +80,13 @@ static PHP_FUNCTION(swow_pcntl_fork)
     if (restart_debug_sampler && !swow_debug_sampler_start()) {
         RETURN_THROWS();
     }
-    if (Z_TYPE_P(return_value) == IS_LONG || Z_LVAL_P(return_value) == 0) {
+    /* pcntl_fork() reports the child as 0 and an error as false, and the loop
+     * belongs to the child that was created */
+    if (Z_TYPE_P(return_value) == IS_LONG && Z_LVAL_P(return_value) == 0) {
         /* Fork event loop in child process
          * TODO: kill all coroutines?  */
         cat_event_fork();
+        swow_signal_interrupt_after_fork_child();
     }
 }
 

@@ -2281,6 +2281,9 @@ PHP_FUNCTION(swow_stream_select)
     retval = cat_select(max_fd + 1, &rfds, &wfds, &efds, tv_p);
 
     if (retval == -1) {
+        /* the warning names the system error, and a signal reports EINTR the way
+         * the core does */
+        errno = cat_orig_errno(cat_get_last_error_code());
         php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s (max_fd=%d)",
             errno, strerror(errno), max_fd);
         RETURN_FALSE;
@@ -2522,6 +2525,9 @@ PHP_FUNCTION(swow_stream_select_unlimited)
     retval = cat_poll(context.fds, context.nfds, cat_time_tv2to(tv_p));
 
     if (retval == -1) {
+        /* the warning names the system error, and a signal reports EINTR the way
+         * the core does */
+        errno = cat_orig_errno(cat_get_last_error_code());
         php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s (max_fd=%d)",
             errno, strerror(errno), INT_MAX);
         RETVAL_FALSE;
@@ -2615,7 +2621,10 @@ PHP_FUNCTION(swow_stream_poll_one)
     }
 
     cat_pollfd_events_t revents;
-    cat_ret_t ret = cat_poll_one(this_fd, events, &revents, timeout);
+    /* a handled signal does not end this wait: the caller asked for one
+     * descriptor and has no result to report for an interrupt */
+    cat_ret_t ret = cat_poll_one_ex(this_fd, events, &revents, timeout,
+        CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
     if (ret == CAT_RET_ERROR) {
         swow_throw_exception_with_last(spl_ce_RuntimeException);
         RETURN_THROWS();
