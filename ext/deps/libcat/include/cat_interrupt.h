@@ -43,9 +43,11 @@ struct cat_interrupt_waiter_s {
  * descriptor must be readable when it fires, and libcat drains it, so the
  * caller must not read from it.
  *
- * The watcher is armed for the rest of the runtime, not only while a waiter is
- * registered, so a signal that arrives between two waits is not lost. Setting a
- * different descriptor replaces the running watcher.
+ * The watcher stays armed for the rest of the runtime, not only while a waiter
+ * waits. A signal that arrives with no waiter reaches the watcher and ends
+ * nothing: the next registration drops its byte, because that handler already
+ * ran and has nothing left to interrupt. Setting a different descriptor
+ * replaces the running watcher.
  *
  * Returns cat_false with CAT_EINVAL for an invalid descriptor, or with the
  * error of the libuv call when the watcher can not start.
@@ -66,6 +68,11 @@ CAT_API void cat_interrupt_source_clear(void);
  * never sees an interrupt. The owner zero-initialises the structure, because
  * the queue membership flag starts out clear, and it unregisters a waiter
  * before it registers that waiter again.
+ *
+ * Registration drops a byte that arrived before any waiter registered, so a
+ * stale signal does not end this wait. It leaves the pair alone when another
+ * waiter already waits, because that byte may be the one the other waiter
+ * wants.
  *
  * The wake callback runs in the poll phase of the event loop. It must be
  * idempotent, because one waiter can be woken more than once in the same loop

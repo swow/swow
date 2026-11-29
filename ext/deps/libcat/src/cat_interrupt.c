@@ -251,6 +251,17 @@ CAT_API void cat_interrupt_waiter_register(cat_interrupt_waiter_t *waiter)
 {
     CAT_ASSERT(waiter->wake != NULL);
 
+    /* A byte that arrived with no waiter belongs to a handler that already ran.
+     * Drop it before the wait starts, or it would end this wait at once for a
+     * signal that has nothing left to interrupt.
+     *
+     * An idle queue is the only one this may drain: while another waiter waits,
+     * a byte in the pair may be the one it wants, and reading it here would
+     * leave that waiter asleep until its timeout */
+    if (cat_queue_empty(&CAT_EVENT_G(interrupt_waits))) {
+        (void) cat_interrupt_drain(CAT_EVENT_G(interrupt_fd));
+    }
+
     waiter->interrupted = cat_false;
     waiter->registered = cat_true;
     cat_queue_push_back(&CAT_EVENT_G(interrupt_waits), &waiter->node);
