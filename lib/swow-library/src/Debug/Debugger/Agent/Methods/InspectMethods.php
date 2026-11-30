@@ -72,10 +72,13 @@ final class InspectMethods extends AbstractMethods
         $path = self::array($params, 'path');
         $render = self::structuredOnly($session, self::array($params, 'render'));
         try {
-            // Coroutine::getDefinedVars() returns nothing for the entry frame of a coroutine,
-            // while get_defined_vars() evaluated in that frame does (the old SDB `vars` relied on the same);
-            // eval() of another coroutine forbids switching, and this fixed expression runs no user code
-            $variables = (array) $coroutine->eval('get_defined_vars()', $frame);
+            $variables = $coroutine->getDefinedVars($frame);
+            if ($variables === []) {
+                // Coroutine::getDefinedVars() still returns nothing for the entry frame of a coroutine
+                // (the closure passed to Coroutine::run()), while get_defined_vars() evaluated there does;
+                // eval() of another coroutine forbids switching, and this fixed expression runs no user code
+                $variables = (array) $coroutine->eval('get_defined_vars()', $frame);
+            }
         } catch (Throwable $throwable) {
             throw new DebuggerException("Unable to read frame #{$frame}: {$throwable->getMessage()}", DebuggerException::INVALID_PARAMS);
         }

@@ -65,19 +65,33 @@ final class BreakpointBridge
     {
     }
 
-    /** @return array{available: bool, reason: string|null, vmKind?: string, jit?: bool} */
+    /**
+     * Engine status plus why it is unusable:
+     *
+     * | cause       | meaning                                                         |
+     * | missing     | the extension in use was built without Swow\Debug\Breakpoints   |
+     * | jit         | opcache.jit is on; JIT-compiled code would skip every trap      |
+     * | unsupported | the platform, VM kind or CPU is not supported (e.g. Windows)    |
+     *
+     * @return array{available: bool, reason: string|null, cause: string|null, vmKind?: string, jit?: bool}
+     */
     public function getStatus(): array
     {
         if (!class_exists(self::ENGINE_CLASS)) {
-            return ['available' => false, 'reason' => 'The Swow extension in use has no breakpoint engine (Swow\Debug\Breakpoints)'];
+            return ['available' => false, 'reason' => 'The Swow extension in use has no breakpoint engine (Swow\Debug\Breakpoints)', 'cause' => 'missing'];
         }
         try {
             $status = self::engine('getStatus');
         } catch (Throwable $throwable) {
-            return ['available' => false, 'reason' => $throwable->getMessage()];
+            return ['available' => false, 'reason' => $throwable->getMessage(), 'cause' => 'unsupported'];
         }
+        if (!is_array($status)) {
+            return ['available' => false, 'reason' => 'Unexpected engine status', 'cause' => 'unsupported'];
+        }
+        $status += ['available' => false, 'reason' => null];
+        $status['cause'] = $status['available'] ? null : (($status['jit'] ?? false) ? 'jit' : 'unsupported');
 
-        return is_array($status) ? $status + ['available' => false, 'reason' => null] : ['available' => false, 'reason' => 'Unexpected engine status'];
+        return $status;
     }
 
     public function isAvailable(): bool
@@ -89,11 +103,31 @@ final class BreakpointBridge
     {
         $status = $this->getStatus();
         if (!$status['available']) {
-            throw new DebuggerException('Breakpoint engine is unavailable: ' . ($status['reason'] ?? 'unknown reason'), DebuggerException::ENGINE_UNAVAILABLE, ['hint' => $status['reason'] ?? null]);
+            throw new DebuggerException(
+                'Breakpoint engine is unavailable: ' . ($status['reason'] ?? 'unknown reason'),
+                DebuggerException::ENGINE_UNAVAILABLE,
+                ['cause' => $status['cause'], 'reason' => $status['reason'], 'jit' => $status['jit'] ?? null, 'vmKind' => $status['vmKind'] ?? null]
+            );
         }
         if (!$this->handlerInstalled) {
             self::engine('setHitHandler', [$this, 'onHit']);
             $this->handlerInstalled = true;
+        }
+    }
+
+    /**
+     * Keep a coroutine of the debugger from stopping at breakpoints, e.g. a session
+     * evaluating code that runs through a breakpointed line would otherwise pause itself.
+     */
+    public function ignore(Coroutine $coroutine): void
+    {
+        if (!class_exists(self::ENGINE_CLASS)) {
+            return;
+        }
+        try {
+            // works whether or not traps are usable, and costs nothing when they are not
+            self::engine('ignore', $coroutine);
+        } catch (Throwable) {
         }
     }
 
@@ -363,13 +397,23 @@ final class BreakpointBridge
      * Hit callback of the engine. It runs in the coroutine that hit the breakpoint,
      * under the debug flag; the engine pauses the coroutine after this returns (action pause).
      *
-     * @param array<string, mixed> $hit {id, kind, coroutineId, file, line, function, hitCount, logMessage?, reason}
+     * | reason     | topic            | extra fields                                  |
+     * | breakpoint | coroutine.paused | kind                                          |
+     * | exception  | coroutine.paused | exception {class, message}                    |
+     * | step/pause | coroutine.paused | (no breakpoint id or kind)                    |
+     * | log        | logpoint         | message                                       |
+     * | error      | breakpoint.error | error (condition or log template failed)      |
+     *
+     * "kind" is also missing when the breakpoint was removed by maxHits before the hit was reported.
+     *
+     * @param array<string, mixed> $hit {id, kind?, reason, coroutineId, file, line, function, hitCount, logMessage?, error?, exception?}
      */
     public function onHit(array $hit): void
     {
         $reason = $hit['reason'] ?? 'breakpoint';
         $coroutineId = (int) ($hit['coroutineId'] ?? 0);
-        $breakpointId = isset($hit['id']) ? (int) $hit['id'] : null;
+        // id 0 means no breakpoint (step, pause)
+        $breakpointId = !empty($hit['id']) ? (int) $hit['id'] : null;
         $target = null;
         if ($reason === 'step' || $reason === 'pause') {
             $sessionId = $this->controllers[$coroutineId] ?? null;
@@ -380,10 +424,13 @@ final class BreakpointBridge
             $target = $this->agent->getSession($sessionId);
         }
         $frame = ['file' => $hit['file'] ?? null, 'line' => $hit['line'] ?? null, 'function' => $hit['function'] ?? null];
-        $data = ['reason' => $reason, 'breakpointId' => $breakpointId, 'coroutineId' => $coroutineId, 'frame' => $frame, 'hitCount' => $hit['hitCount'] ?? null];
-        if (array_key_exists('logMessage', $hit)) {
+        $data = ['reason' => $reason, 'breakpointId' => $breakpointId, 'kind' => $hit['kind'] ?? null, 'coroutineId' => $coroutineId, 'frame' => $frame, 'hitCount' => $hit['hitCount'] ?? null];
+        if (isset($hit['exception'])) {
+            $data['exception'] = $hit['exception'];
+        }
+        if ($reason === 'log') {
             $topic = 'logpoint';
-            $data['message'] = $hit['logMessage'];
+            $data['message'] = $hit['logMessage'] ?? null;
         } elseif ($reason === 'error') {
             $topic = 'breakpoint.error';
             $data['error'] = $hit['error'] ?? null;

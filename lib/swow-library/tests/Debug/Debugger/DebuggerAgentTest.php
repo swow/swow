@@ -340,7 +340,8 @@ final class DebuggerAgentTest extends TestCase
 
     public function testBreakpointMethodsNeedTheEngine(): void
     {
-        if (class_exists(BreakpointBridge::ENGINE_CLASS)) {
+        $engine = BreakpointBridge::ENGINE_CLASS;
+        if (class_exists($engine) && $engine::getStatus()['available']) {
             $this->markTestSkipped('The breakpoint engine is available');
         }
         $connection = $this->connect($this->startAgent());
@@ -356,6 +357,9 @@ final class DebuggerAgentTest extends TestCase
                 $this->fail("{$method} must need the engine");
             } catch (ClientException $exception) {
                 $this->assertSame('EngineUnavailable', $exception->getErrorCode());
+                // the client learns why: no engine in this build, JIT on, or an unsupported platform
+                $this->assertContains($exception->getData()['cause'] ?? null, ['missing', 'jit', 'unsupported']);
+                $this->assertNotEmpty($exception->getData()['reason']);
             }
         }
         $this->assertFalse($connection->call('breakpoint.list')['engine']['available']);

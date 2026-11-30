@@ -387,6 +387,7 @@ final class DebuggerAgent
         $coroutine = new Coroutine($callable);
         // register before it runs, it may list coroutines before its first switch
         $this->agentCoroutines[$coroutine] = true;
+        $this->getBreakpoints()->ignore($coroutine);
         $coroutine->resume(...$arguments);
 
         return $coroutine;
