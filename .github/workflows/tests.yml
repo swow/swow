@@ -118,7 +118,6 @@ jobs:
         php-version: ['8.5', '8.4', '8.3', '8.2']
         #php-version: ['8.0']
         ts: ['nts', 'ts']
-      max-parallel: 5
 
     services:
       postgres:
@@ -256,7 +255,6 @@ jobs:
         php-version: ['8.5', '8.4', '8.3', '8.2']
         #php-version: ['8.0']
         ts: ['nts', 'ts']
-      max-parallel: 5
 
     steps:
 
