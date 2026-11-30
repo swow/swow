@@ -38,6 +38,7 @@ run-tests-x.php
 !/tests/*/*/
 !/tests/*/*.phpt
 !/tests/*/*.inc
+!/tests/*/CONFLICTS
 !/tests/*/*/*.phpt
 !/tests/*/*/*.inc
 !/tests/include/*
