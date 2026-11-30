@@ -167,7 +167,6 @@ CAT_GLOBALS_DECLARE(swow_breakpoint);
 SWOW_API zend_class_entry *swow_breakpoints_ce;
 
 static zend_op_array *(*swow_bp_original_compile_file)(zend_file_handle *file_handle, int type);
-static zend_result (*swow_bp_original_post_startup_cb)(void);
 static void (*swow_bp_original_throw_exception_hook)(zend_object *exception);
 static swow_interrupt_function_t swow_bp_original_interrupt_function;
 
@@ -616,15 +615,19 @@ static zend_op_array *swow_bp_compile_file(zend_file_handle *file_handle, int ty
     return op_array;
 }
 
-static zend_result swow_bp_post_startup(void)
+/* The hook must wrap opcache's, never the other way round:
+ * | opcache wraps us       | we see the temporary op_arrays of a cache miss, |
+ * |                        | which opcache copies to SHM and frees, and      |
+ * |                        | nothing at all on a cache hit                   |
+ * | we wrap opcache        | we see what will run: SHM code or a plain       |
+ * |                        | compile, hits and misses alike                  |
+ * opcache installs its hook in its post-startup callback after calling the
+ * previous one (ours, had we used it), so the hook is installed once at the
+ * first request, when every startup hook is in place. */
+static void swow_bp_install_compile_hook(void)
 {
-    if (swow_bp_original_post_startup_cb != NULL && swow_bp_original_post_startup_cb() != SUCCESS) {
-        return FAILURE;
-    }
-    /* after opcache installed its compile hook, so cache hits are seen too */
     swow_bp_original_compile_file = zend_compile_file;
     zend_compile_file = swow_bp_compile_file;
-    return SUCCESS;
 }
 /* }}} */
 
@@ -1069,7 +1072,17 @@ static void swow_bp_interrupt_function(zend_execute_data *execute_data)
             if (frame != NULL) {
                 s_coroutine->coroutine.flags &= ~SWOW_COROUTINE_FLAG_PAUSE_PENDING;
                 swow_bp_hit_t hit = { "pause", 0, 0, NULL, NULL, NULL };
+                /* After an internal call (e.g. usleep() that waited while the
+                 * pause was requested), zend_fcall_interrupt() runs us with the
+                 * finished internal frame still current. Pause with the PHP
+                 * frame on top so that level 0 of the paused coroutine's trace
+                 * is the frame the hit reports, as for breakpoints; the
+                 * internal frame stays on the VM stack and is restored before
+                 * DO_ICALL releases it. */
+                zend_execute_data *current = EG(current_execute_data);
+                EG(current_execute_data) = frame;
                 swow_bp_pause(s_coroutine, &hit, frame, frame->opline);
+                EG(current_execute_data) = current;
             }
         }
     }
@@ -1120,12 +1133,33 @@ static void swow_bp_remove(swow_bp_t *bp)
     swow_bp_free(bp);
 }
 
+/* Running code that no function or class table holds: the top-level code of
+ * scripts that are still executing and the closures declared in it, e.g.
+ * Coroutine::run(function () { ... }) in the main script. Every coroutine's
+ * stack is walked, since the breakpoint is usually added from another one. */
+static void swow_bp_collect_running(swow_bp_op_arrays_t *list)
+{
+    swow_coroutine_t *current = swow_coroutine_get_current();
+    zval *z_coroutine;
+    ZEND_HASH_FOREACH_VAL(SWOW_COROUTINE_G(map), z_coroutine) {
+        swow_coroutine_t *s_coroutine = swow_coroutine_get_from_object(Z_OBJ_P(z_coroutine));
+        zend_execute_data *execute_data = s_coroutine == current ? EG(current_execute_data) :
+            s_coroutine->executor != NULL ? s_coroutine->executor->current_execute_data : NULL;
+        for (; execute_data != NULL; execute_data = execute_data->prev_execute_data) {
+            if (execute_data->func != NULL && ZEND_USER_CODE(execute_data->func->type)) {
+                swow_bp_collect_op_array(list, &execute_data->func->op_array);
+            }
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
 static void swow_bp_resolve_loaded(swow_bp_t *bp)
 {
     swow_bp_op_arrays_t list;
     swow_bp_op_arrays_init(&list);
     swow_bp_collect_function_table(&list, EG(function_table), 0);
     swow_bp_collect_class_table(&list, EG(class_table), 0);
+    swow_bp_collect_running(&list);
     swow_bp_resolve(bp, &list);
     swow_bp_op_arrays_destroy(&list);
 }
@@ -1712,8 +1746,6 @@ zend_result swow_breakpoint_module_init(INIT_FUNC_ARGS)
     }
 #endif
 
-    swow_bp_original_post_startup_cb = zend_post_startup_cb;
-    zend_post_startup_cb = swow_bp_post_startup;
     swow_bp_original_throw_exception_hook = zend_throw_exception_hook;
     zend_throw_exception_hook = swow_bp_throw_exception_hook;
     swow_bp_original_interrupt_function = zend_interrupt_function;
@@ -1751,6 +1783,10 @@ zend_result swow_breakpoint_runtime_init(INIT_FUNC_ARGS)
     zend_hash_init(&SWOW_BP_G(paused), 0, NULL, NULL, 0);
     ZVAL_UNDEF(&SWOW_BP_G(hit_handler));
     SWOW_BP_G(running) = true;
+    {
+        static uv_once_t compile_hook_once = UV_ONCE_INIT;
+        uv_once(&compile_hook_once, swow_bp_install_compile_hook);
+    }
 
     return SUCCESS;
 }

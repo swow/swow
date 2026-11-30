@@ -17,6 +17,7 @@ Breakpoints::setHitHandler(static function (array $hit) use (&$hits): void {
 
 $ticks = 0;
 $stop = false;
+$sleepLine = __LINE__ + 3;
 $worker = Coroutine::run(static function () use (&$ticks, &$stop): void {
     while (!$stop) {
         usleep(1000);
@@ -32,6 +33,16 @@ Assert::true(Breakpoints::isPaused($worker));
 Assert::false(Breakpoints::isPausePending($worker));
 Assert::same($hits[0]['reason'], 'pause');
 Assert::same($hits[0]['coroutineId'], $worker->getId());
+// the request arrived while usleep() waited: the pause happens right after the
+// internal call returns, and level 0 is still the PHP frame that the hit reports
+Assert::same($hits[0]['line'], $sleepLine);
+Assert::same($worker->getTrace()[0]['function'], $hits[0]['function']);
+Assert::same($worker->getExecutedFunctionName(), $hits[0]['function']);
+Assert::same($worker->getExecutedLineno(), $sleepLine);
+// stepping from there continues in the same frame
+Assert::true(Breakpoints::step($worker, 'over'));
+Assert::same($worker->getExecutedLineno(), $sleepLine + 1);
+Assert::true(Breakpoints::isPaused($worker));
 $frozen = $ticks;
 usleep(10000);
 Assert::same($ticks, $frozen);
@@ -43,7 +54,7 @@ Assert::true($bp['verified']);
 Assert::same(bp_sum(3), 3);
 Breakpoints::remove($bp['id']);
 Breakpoints::ignore(Coroutine::getCurrent(), false);
-Assert::count($hits, 1);
+Assert::count($hits, 2);
 
 $stop = true;
 Assert::true(Breakpoints::resume($worker));
