@@ -6,3 +6,10 @@ coverage:
     project:
       default:
         threshold: 0.1%
+flag_management:
+  default_rules:
+    # Every test job uploads its own flag (see .github/workflows/tests.yml). When a run skips jobs,
+    # such as a reduced feature branch run or a cancelled run, their flags keep the coverage of an
+    # earlier commit instead of counting as uncovered. Full runs on ci, develop and pull requests
+    # upload every flag, so nothing is carried forward there.
+    carryforward: true

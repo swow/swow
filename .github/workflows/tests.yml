@@ -240,6 +240,8 @@ jobs:
           fail_ci_if_error: true
           files: ${{ matrix.ts == 'nts' && 'coverage.info,./lib/swow-library/build/coverage.xml' || 'coverage.info' }}
           token: ${{ secrets.CODECOV_TOKEN }}
+          # One flag per matrix job lets Codecov carry forward the jobs a run skips.
+          flags: ${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts }}
           verbose: true
 
       - name: Fail if required tests failed
@@ -425,6 +427,8 @@ jobs:
           fail_ci_if_error: true
           files: ${{ matrix.ts == 'nts' && 'coverage.info,./lib/swow-library/build/coverage.xml' || 'coverage.info' }}
           token: ${{ secrets.CODECOV_TOKEN }}
+          # One flag per matrix job lets Codecov carry forward the jobs a run skips.
+          flags: ${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts }}
           verbose: true
 
       - name: Fail if required tests failed
@@ -718,6 +722,8 @@ jobs:
           fail_ci_if_error: true
           files: coverage.xml
           token: ${{ secrets.CODECOV_TOKEN }}
+          # One flag per matrix job lets Codecov carry forward the jobs a run skips.
+          flags: ${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts }}
           verbose: true
 
       - name: Fail if required tests failed
