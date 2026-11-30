@@ -16,6 +16,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  select-matrix:
+    name: Select test matrix
+    runs-on: "ubuntu-latest"
+    outputs:
+      unix: ${{ steps.select.outputs.unix }}
+      windows: ${{ steps.select.outputs.windows }}
+    steps:
+      - name: Select test matrix
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          # GitHub Free allows 5 concurrent macOS jobs per account, so a full run per feature branch push
+          # makes parallel branches queue behind each other. Feature branch pushes test the lowest and the
+          # highest PHP version with both thread-safety modes; Codecov carries the coverage of the skipped
+          # jobs forward from an earlier commit (see codecov.yml).
+          # | Event                            | Matrix  |
+          # | push to ci, develop or a tag     | full    |
+          # | pull_request, workflow_dispatch  | full    |
+          # | push to any other branch         | reduced |
+          case "${EVENT_NAME}:${REF}" in
+            push:refs/heads/ci | push:refs/heads/develop | push:refs/tags/*) scope=full ;;
+            push:*) scope=reduced ;;
+            *) scope=full ;;
+          esac
+          if [ "$scope" = full ]; then
+            unix='[
+              {"php-version": "8.5", "ts": "nts"}, {"php-version": "8.5", "ts": "ts"},
+              {"php-version": "8.4", "ts": "nts"}, {"php-version": "8.4", "ts": "ts"},
+              {"php-version": "8.3", "ts": "nts"}, {"php-version": "8.3", "ts": "ts"},
+              {"php-version": "8.2", "ts": "nts"}, {"php-version": "8.2", "ts": "ts"}
+            ]'
+            windows='[
+              {"php-version": "8.5", "ts": "nts", "vsver": "17"}, {"php-version": "8.5", "ts": "ts", "vsver": "17"},
+              {"php-version": "8.4", "ts": "nts", "vsver": "17"}, {"php-version": "8.4", "ts": "ts", "vsver": "17"},
+              {"php-version": "8.3", "ts": "nts", "vsver": "16"}, {"php-version": "8.3", "ts": "ts", "vsver": "16"},
+              {"php-version": "8.2", "ts": "nts", "vsver": "16"}, {"php-version": "8.2", "ts": "ts", "vsver": "16"}
+            ]'
+          else
+            unix='[{"php-version": "8.5", "ts": "ts"}, {"php-version": "8.2", "ts": "nts"}]'
+            windows='[{"php-version": "8.5", "ts": "ts", "vsver": "17"}, {"php-version": "8.2", "ts": "nts", "vsver": "16"}]'
+          fi
+          {
+            echo "unix=$(jq -c '{include: .}' <<< "$unix")"
+            echo "windows=$(jq -c '{include: map(. + {arch: "x64"})}' <<< "$windows")"
+          } >> "$GITHUB_OUTPUT"
+          echo "Selected the $scope test matrix for ${EVENT_NAME} on ${REF}"
+
   cs-check:
     name: Coding style check
     runs-on: "ubuntu-latest"
@@ -112,12 +161,10 @@ jobs:
   linux-tests:
     name: PHP ${{ matrix.php-version }} ${{ matrix.ts }} Test on ubuntu-latest
     runs-on: "ubuntu-latest"
+    needs: select-matrix
     strategy:
       fail-fast: false
-      matrix:
-        php-version: ['8.5', '8.4', '8.3', '8.2']
-        #php-version: ['8.0']
-        ts: ['nts', 'ts']
+      matrix: ${{ fromJSON(needs.select-matrix.outputs.unix) }}
 
     services:
       postgres:
@@ -251,12 +298,10 @@ jobs:
   macos-tests:
     name: PHP ${{ matrix.php-version }} ${{ matrix.ts }} Test on macos-latest
     runs-on: "macos-latest"
+    needs: select-matrix
     strategy:
       fail-fast: false
-      matrix:
-        php-version: ['8.5', '8.4', '8.3', '8.2']
-        #php-version: ['8.0']
-        ts: ['nts', 'ts']
+      matrix: ${{ fromJSON(needs.select-matrix.outputs.unix) }}
 
     steps:
 
@@ -438,30 +483,10 @@ jobs:
   windows-tests:
     name: PHP ${{ matrix.php-version }} ${{ matrix.ts }} Test with VS${{ matrix.vsver }}
     runs-on: windows-2022
+    needs: select-matrix
     strategy:
       fail-fast: false
-      matrix:
-        php-version: ["8.3", "8.2"]
-        arch: ["x64"]
-        ts: ["nts", "ts"]
-        vsver: ["16"]
-        include:
-          - php-version: "8.5"
-            arch: "x64"
-            ts: "nts"
-            vsver: "17"
-          - php-version: "8.5"
-            arch: "x64"
-            ts: "ts"
-            vsver: "17"
-          - php-version: "8.4"
-            arch: "x64"
-            ts: "nts"
-            vsver: "17"
-          - php-version: "8.4"
-            arch: "x64"
-            ts: "ts"
-            vsver: "17"
+      matrix: ${{ fromJSON(needs.select-matrix.outputs.windows) }}
       max-parallel: 10
     steps:
       - name: Checkout
