@@ -35,6 +35,10 @@ use const STDERR;
  * With several workers one port can not be shared: pass port 0 for a random port,
  * or let restartAfterFork() add the worker id to the base port. The actual port is
  * published in the unit metadata.
+ *
+ * Without a Unix socket (Windows), the default configuration uses this transport on
+ * 127.0.0.1 with a port the system picks, and the agent writes the unit record with
+ * that address into the endpoint directory, so `sdb` finds it like a Unix socket.
  */
 class TcpTransport extends SocketTransport
 {
@@ -42,9 +46,11 @@ class TcpTransport extends SocketTransport
 
     protected int $basePort;
 
-    public function __construct(protected string $host = '127.0.0.1', protected int $port = 33284)
+    /** @param string|null $dir endpoint directory for the unit record, written when there is no Unix socket */
+    public function __construct(protected string $host = '127.0.0.1', protected int $port = 33284, ?string $dir = null)
     {
         $this->basePort = $port;
+        $this->dir = $dir;
     }
 
     protected function getTransportName(): string

@@ -35,7 +35,11 @@ use function array_filter;
 use function array_values;
 use function class_exists;
 use function file;
+use function getmypid;
+use function is_dir;
+use function rmdir;
 use function str_contains;
+use function sys_get_temp_dir;
 use function usleep;
 
 /**
@@ -81,12 +85,21 @@ final class DebuggerBreakpointTest extends TestCase
         }
         $this->server?->close();
         DebuggerAgent::registerSnapshotExtension('breakpoint-test', null);
+        if (is_dir(self::directory())) {
+            @rmdir(self::directory());
+        }
+    }
+
+    /** Endpoint directory of these tests, so the unit record of the TCP endpoint stays out of the shared one */
+    private static function directory(): string
+    {
+        return sys_get_temp_dir() . '/sdbbp-' . getmypid();
     }
 
     private function connect(string $level = DebuggerLevel::CONTROL): StreamClientConnection
     {
         // TCP keeps the test independent of Unix sockets (Windows); port 0 picks a free port
-        $agent = DebuggerAgent::getInstance() ?? DebuggerAgent::start(new DebuggerAgentConfig(level: $level, transports: [new TcpTransport('127.0.0.1', 0)], audit: false));
+        $agent = DebuggerAgent::getInstance() ?? DebuggerAgent::start(new DebuggerAgentConfig(level: $level, transports: [new TcpTransport('127.0.0.1', 0, self::directory())], audit: false));
         $this->assertNotNull($agent);
         $connection = new StreamClientConnection('tcp://' . $agent->getConfig()->transports[0]->describe()['address'], 10);
         $connection->initialize(['client' => ['name' => 'phpunit']]);

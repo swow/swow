@@ -84,7 +84,7 @@ final class DebuggerAgentTest extends TestCase
             requireElevation: $requireElevation,
             transports: $transports ?: [
                 // Windows has no Unix domain sockets, so the protocol tests run over loopback TCP there
-                UnixSocketTransport::isSupported() ? new UnixSocketTransport($this->dir) : new TcpTransport('127.0.0.1', 0),
+                UnixSocketTransport::isSupported() ? new UnixSocketTransport($this->dir) : new TcpTransport('127.0.0.1', 0, $this->dir),
             ],
             audit: false,
         ));
@@ -108,13 +108,6 @@ final class DebuggerAgentTest extends TestCase
         return $transport instanceof UnixSocketTransport ? 'unix://' . $transport->getPath() : 'tcp://' . $transport->describe()['address'];
     }
 
-    private function skipWithoutUnixSocket(): void
-    {
-        if (!UnixSocketTransport::isSupported()) {
-            $this->markTestSkipped('Unix domain sockets are not supported on this platform');
-        }
-    }
-
     private function connect(DebuggerAgent $agent): StreamClientConnection
     {
         $connection = new StreamClientConnection($this->address($agent), 10);
@@ -131,14 +124,11 @@ final class DebuggerAgentTest extends TestCase
     public function testInitializeDescribesTheUnitAndListsCoroutines(): void
     {
         $agent = $this->startAgent();
-        // unit metadata files are published next to the Unix socket only
-        if (UnixSocketTransport::isSupported()) {
-            $units = Endpoints::listUnits($this->dir);
-            $this->assertCount(1, $units);
-            $this->assertTrue($units[0]['alive']);
-            $this->assertSame(getmypid(), $units[0]['pid']);
-            $this->assertSame('unix://' . $this->unixTransport($agent)->getPath(), Endpoints::resolve(null, null, null, $this->dir));
-        }
+        $units = Endpoints::listUnits($this->dir);
+        $this->assertCount(1, $units);
+        $this->assertTrue($units[0]['alive']);
+        $this->assertSame(getmypid(), $units[0]['pid']);
+        $this->assertSame($this->address($agent), Endpoints::resolve(null, null, null, $this->dir));
 
         $connection = $this->connect($agent);
         $initialize = $connection->getInitializeResult();
@@ -368,7 +358,9 @@ final class DebuggerAgentTest extends TestCase
 
     public function testTcpTransportAndMultipleSessions(): void
     {
-        $agent = $this->startAgent(transports: [new TcpTransport('127.0.0.1', 0)]);
+        // without a Unix socket the TCP endpoint publishes the unit record, so clients find its address
+        $agent = $this->startAgent(transports: [new TcpTransport('127.0.0.1', 0, $this->dir)]);
+        $this->assertSame($this->address($agent), Endpoints::resolve(null, null, null, $this->dir));
         $first = $this->connect($agent);
         $second = $this->connect($agent);
         $this->assertNotSame($first->getInitializeResult()['sessionId'], $second->getInitializeResult()['sessionId']);
@@ -392,11 +384,21 @@ final class DebuggerAgentTest extends TestCase
         $this->assertInstanceOf(UnixSocketTransport::class, $config->transports[0]);
         $this->assertSame('/tmp/sdb-env', $config->transports[0]->getDirectory());
         $this->assertSame(['type' => 'tcp', 'address' => '127.0.0.1:4000'], $config->transports[1]->describe());
+        // SWOW_SDB_DIR also moves the unit record of a TCP endpoint
+        $tcp = (new DebuggerAgentConfig(transports: [new TcpTransport('127.0.0.1', 0)]))->withEnvironment(['SWOW_SDB_DIR' => '/tmp/sdb-dir'])->transports[0];
+        $this->assertInstanceOf(TcpTransport::class, $tcp);
+        $this->assertSame('/tmp/sdb-dir', $tcp->getDirectory());
         $this->assertFalse((new DebuggerAgentConfig())->withEnvironment(['SWOW_SDB' => 'off'])->enabled);
         $defaults = (new DebuggerAgentConfig())->withEnvironment([]);
         $this->assertSame(DebuggerLevel::CONTROL, $defaults->level);
-        $this->assertInstanceOf(UnixSocketTransport::class, $defaults->transports[0]);
         $this->assertCount(1, $defaults->transports);
+        if (UnixSocketTransport::isSupported()) {
+            $this->assertInstanceOf(UnixSocketTransport::class, $defaults->transports[0]);
+        } else {
+            // e.g. Windows: loopback only, on a port the system picks
+            $this->assertInstanceOf(TcpTransport::class, $defaults->transports[0]);
+            $this->assertSame(['type' => 'tcp', 'address' => '127.0.0.1:0'], $defaults->transports[0]->describe());
+        }
     }
 
     public function testUnixSocketTransportFailsToStartWithoutUnixSockets(): void
@@ -413,12 +415,16 @@ final class DebuggerAgentTest extends TestCase
 
     public function testStopRemovesTheEndpoint(): void
     {
-        $this->skipWithoutUnixSocket();
         $agent = $this->startAgent();
-        $path = $this->unixTransport($agent)->getPath();
-        $this->assertFileExists($path);
+        $this->assertCount(1, Endpoints::listUnits($this->dir));
+        $path = UnixSocketTransport::isSupported() ? $this->unixTransport($agent)->getPath() : null;
+        if ($path !== null) {
+            $this->assertFileExists($path);
+        }
         DebuggerAgent::stop();
-        $this->assertFileDoesNotExist($path);
+        if ($path !== null) {
+            $this->assertFileDoesNotExist($path);
+        }
         $this->assertNull(DebuggerAgent::getInstance());
         $this->assertSame([], Endpoints::listUnits($this->dir));
     }

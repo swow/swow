@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Swow\Debug\Debugger;
 
+use Swow\Debug\Debugger\Transport\SocketTransport;
 use Swow\Debug\Debugger\Transport\TcpTransport;
 use Swow\Debug\Debugger\Transport\TransportInterface;
 use Swow\Debug\Debugger\Transport\UnixSocketTransport;
@@ -36,6 +37,7 @@ use function trim;
  *
  * ```php
  * // local development, everything enabled, Unix socket only
+ * // (where there are no Unix sockets, e.g. Windows: 127.0.0.1 on a port the system picks)
  * DebuggerAgent::start();
  *
  * // also reachable over the loopback interface (e.g. from `sdb repl --tcp 127.0.0.1:33284`)
@@ -57,7 +59,7 @@ use function trim;
  * | variable                     | example                            | overrides                 |
  * | SWOW_SDB                     | off, observe, inspect, control     | enabled / level           |
  * | SWOW_SDB_TRANSPORTS          | unix,tcp://127.0.0.1:33284         | transports                |
- * | SWOW_SDB_DIR                 | /tmp/swow-sdb                      | Unix socket directory     |
+ * | SWOW_SDB_DIR                 | /tmp/swow-sdb                      | endpoint directory        |
  * | SWOW_SDB_REQUIRE_ELEVATION   | 1                                  | requireElevation          |
  * | SWOW_SDB_PAUSE_LEASE         | 60                                 | pauseLeaseSeconds         |
  *
@@ -74,7 +76,8 @@ class DebuggerAgentConfig
     /**
      * @param string $level ceiling of every session, see DebuggerLevel
      * @param bool $requireElevation when true, sessions start at observe and call session.elevate (with a reason and a TTL) to go up to the ceiling
-     * @param TransportInterface[]|null $transports null means a Unix socket in the default directory
+     * @param TransportInterface[]|null $transports null means a Unix socket in the default directory,
+     *                                              or loopback TCP on a system-picked port where there are no Unix sockets
      * @param int|null $pauseLeaseSeconds upper bound of how long a session may keep a coroutine paused, null means until the session ends
      * @param object|null $auditLogger optional PSR-3 logger (anything with an info(string, array) method), audit lines always go to STDERR when $audit is true
      * @param string[] $redactPatterns extra regular expressions matched against array keys and property names
@@ -98,7 +101,7 @@ class DebuggerAgentConfig
         public bool $enabled = true,
     ) {
         DebuggerLevel::assertValid($level);
-        $this->transports = $transports ?? [new UnixSocketTransport()];
+        $this->transports = $transports ?? self::defaultTransports();
     }
 
     /**
@@ -134,8 +137,8 @@ class DebuggerAgentConfig
             $config->transports = static::parseTransports($transports, $dir);
         } elseif ($dir !== null) {
             foreach ($config->transports as $index => $transport) {
-                if ($transport instanceof UnixSocketTransport) {
-                    $config->transports[$index] = new UnixSocketTransport($dir);
+                if ($transport instanceof SocketTransport) {
+                    $config->transports[$index] = $transport->withDirectory($dir);
                 }
             }
         }
@@ -149,6 +152,19 @@ class DebuggerAgentConfig
         }
 
         return $config;
+    }
+
+    /**
+     * | platform             | default transport                                         |
+     * | Unix sockets exist   | Unix socket in the endpoint directory                     |
+     * | no Unix sockets      | TCP on 127.0.0.1, port picked by the system, unit record  |
+     * |                      | with the address in the endpoint directory (e.g. Windows) |
+     *
+     * @return TransportInterface[]
+     */
+    public static function defaultTransports(): array
+    {
+        return [UnixSocketTransport::isSupported() ? new UnixSocketTransport() : new TcpTransport('127.0.0.1', 0)];
     }
 
     /**
@@ -172,13 +188,13 @@ class DebuggerAgentConfig
                 $address = substr($item, strlen('tcp://'));
                 $colon = strrpos($address, ':');
                 if ($colon === false) {
-                    $transports[] = new TcpTransport($address, static::DEFAULT_TCP_PORT);
+                    $transports[] = new TcpTransport($address, static::DEFAULT_TCP_PORT, $defaultDir);
                 } else {
                     $host = substr($address, 0, $colon);
                     if (str_starts_with($host, '[')) {
                         $host = substr($host, 1, -1);
                     }
-                    $transports[] = new TcpTransport($host, (int) substr($address, $colon + 1));
+                    $transports[] = new TcpTransport($host, (int) substr($address, $colon + 1), $defaultDir);
                 }
             } else {
                 throw new DebuggerException("Unknown SDB transport '{$item}', expected unix, unix:<dir> or tcp://<host>:<port>", DebuggerException::INVALID_PARAMS);

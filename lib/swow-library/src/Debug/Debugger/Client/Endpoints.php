@@ -32,7 +32,8 @@ use function substr;
 use function sys_get_temp_dir;
 
 /**
- * Finds agent endpoints: every `<pid>-<threadId>.json` in the SDB directory describes one execution unit.
+ * Finds agent endpoints: every `<pid>-<threadId>.json` in the SDB directory describes one execution unit,
+ * reachable through the Unix socket next to it, or through the TCP address it records when there is no socket.
  *
  * A unit whose process is gone is reported as stale and skipped; the client never deletes files,
  * because a new process may be creating them at the same moment.
@@ -65,9 +66,25 @@ final class Endpoints
             if (!is_array($metadata) || !isset($metadata['pid'])) {
                 continue;
             }
+            // the record sits next to the Unix socket, or carries the TCP address where there is none (Windows)
             $socket = substr($file, 0, -5) . '.sock';
-            $metadata['address'] = 'unix://' . $socket;
-            $metadata['alive'] = file_exists($socket) && self::isProcessAlive((int) $metadata['pid']);
+            $tcp = null;
+            $hasUnix = false;
+            foreach ((array) ($metadata['transports'] ?? []) as $transport) {
+                $type = is_array($transport) ? ($transport['type'] ?? null) : null;
+                if ($type === 'unix') {
+                    $hasUnix = true;
+                } elseif ($type === 'tcp' && $tcp === null && is_string($transport['address'] ?? null)) {
+                    $tcp = $transport['address'];
+                }
+            }
+            if ($hasUnix || $tcp === null) {
+                $metadata['address'] = 'unix://' . $socket;
+                $metadata['alive'] = file_exists($socket) && self::isProcessAlive((int) $metadata['pid']);
+            } else {
+                $metadata['address'] = 'tcp://' . $tcp;
+                $metadata['alive'] = self::isProcessAlive((int) $metadata['pid']);
+            }
             $units[] = $metadata;
         }
 

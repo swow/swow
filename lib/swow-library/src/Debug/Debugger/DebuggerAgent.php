@@ -29,6 +29,7 @@ use Swow\Debug\Debugger\Agent\ValueRenderer;
 use Swow\Debug\Debugger\Client\Repl;
 use Swow\Debug\Debugger\Transport\InProcessClientConnection;
 use Swow\Debug\Debugger\Transport\SwowTtyReplIo;
+use Swow\Debug\Debugger\Transport\TcpTransport;
 use Swow\Debug\Debugger\Transport\TransportInterface;
 use Swow\Debug\Debugger\Transport\UnixSocketTransport;
 use Swow\Watchdog;
@@ -688,11 +689,18 @@ final class DebuggerAgent
             'requireElevation' => $this->config->requireElevation,
             'transports' => $this->describeTransports(),
         ];
+        // one record per unit: written next to the Unix socket, or by the first TCP endpoint when there is none
+        $recorder = null;
         foreach ($this->config->transports as $transport) {
             if ($transport instanceof UnixSocketTransport) {
-                $transport->writeMetadata($metadata);
+                $recorder = $transport;
+                break;
+            }
+            if ($recorder === null && $transport instanceof TcpTransport) {
+                $recorder = $transport;
             }
         }
+        $recorder?->writeMetadata($this, $metadata);
     }
 
     /** @return array<string, mixed> */
