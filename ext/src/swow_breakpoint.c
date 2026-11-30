@@ -533,7 +533,19 @@ static bool swow_bp_function_matches(const swow_bp_t *bp, const zend_op_array *o
     if (bp->class_name == NULL) {
         return op_array->scope == NULL;
     }
-    return op_array->scope != NULL && zend_string_equals_ci(op_array->scope->name, bp->class_name);
+    if (op_array->scope != NULL && zend_string_equals_ci(op_array->scope->name, bp->class_name)) {
+        return true;
+    }
+    /* "Child::method" may name a method that Child inherits or takes from a
+     * trait: its op_array has another scope (or is a trait copy skipped by the
+     * opcodes de-duplication), but Child's method table points at the same
+     * opcodes. The lookup never autoloads. */
+    zend_class_entry *ce = zend_hash_find_ptr_lc(EG(class_table), bp->class_name);
+    if (ce == NULL) {
+        return false;
+    }
+    zend_function *function = zend_hash_find_ptr_lc(&ce->function_table, bp->function_name);
+    return function != NULL && function->type == ZEND_USER_FUNCTION && function->op_array.opcodes == op_array->opcodes;
 }
 
 static void swow_bp_resolve_function(swow_bp_t *bp, swow_bp_op_arrays_t *list)
@@ -840,6 +852,16 @@ static bool swow_bp_evaluate(swow_bp_t *bp, swow_coroutine_t *s_coroutine, zend_
 {
     if (bp->coroutine_ids != NULL && !zend_hash_index_exists(bp->coroutine_ids, (zend_ulong) s_coroutine->coroutine.id)) {
         return false;
+    }
+    if (bp->class_name != NULL) {
+        /* the trap sits on opcodes shared with the parent class: "Child::method"
+         * only hits when called on Child or a subclass, while "Parent::method"
+         * also hits for children; a trait name hits in every using class */
+        zend_class_entry *ce = zend_hash_find_ptr_lc(EG(class_table), bp->class_name);
+        zend_class_entry *called = zend_get_called_scope(frame);
+        if (ce != NULL && !(ce->ce_flags & ZEND_ACC_TRAIT) && (called == NULL || !instanceof_function(called, ce))) {
+            return false;
+        }
     }
     if (bp->condition != NULL) {
         bool result = false;
