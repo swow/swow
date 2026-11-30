@@ -14,10 +14,10 @@ $hits = [];
 Breakpoints::setHitHandler(static function (array $hit) use (&$hits): void {
     $hits[] = $hit['reason'] . ':' . $hit['function'] . ':' . $hit['line'];
 });
-$where = static fn (Coroutine $co): string => $co->getExecutedFunctionName() . ':' . $co->getExecutedLineno();
+$where = static fn(Coroutine $co): string => $co->getExecutedFunctionName() . ':' . $co->getExecutedLineno();
 
 $bp = Breakpoints::add(['file' => __DIR__ . '/target.inc', 'line' => 14]);
-$co = Coroutine::run(static fn () => bp_outer(2));
+$co = Coroutine::run(static fn() => bp_outer(2));
 Assert::same($where($co), 'bp_outer:14');
 Breakpoints::remove($bp['id']);
 
@@ -45,7 +45,7 @@ Assert::false(Breakpoints::isPaused($co));
 Assert::false($co->isAvailable());
 Assert::same(array_slice($hits, 0, 8), ['breakpoint:bp_outer:14', 'step:bp_sum:5', 'step:bp_sum:6', 'step:bp_sum:7', 'step:bp_sum:6', 'step:bp_outer:14', 'step:bp_outer:15', 'step:bp_outer:16']);
 Assert::false(Breakpoints::step($co, 'over'));
-Assert::throws(static fn () => Breakpoints::step(Coroutine::getCurrent(), 'sideways'), ValueError::class);
+Assert::throws(static fn() => Breakpoints::step(Coroutine::getCurrent(), 'sideways'), ValueError::class);
 
 // stepping a coroutine across a coroutine switch: others pass the temporary traps
 $log = [];

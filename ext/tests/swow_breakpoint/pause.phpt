@@ -52,7 +52,7 @@ Assert::false($worker->isAvailable());
 Assert::greaterThan($ticks, $frozen);
 
 // cancelling a pending request
-$sleeper = Coroutine::run(static fn () => usleep(5000));
+$sleeper = Coroutine::run(static fn() => usleep(5000));
 Breakpoints::pause($sleeper);
 Assert::true(Breakpoints::resume($sleeper));
 Assert::false(Breakpoints::isPausePending($sleeper));

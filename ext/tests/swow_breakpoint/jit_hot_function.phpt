@@ -37,7 +37,7 @@ Assert::false($function['verified']);
 for ($k = 0; $k < 2000; $k++) {
     Assert::same(bp_sum(10), 45);
 }
-$co = Coroutine::run(static fn () => bp_sum(10));
+$co = Coroutine::run(static fn() => bp_sum(10));
 Assert::false(Breakpoints::isPaused($co));
 Assert::same($hits, 0);
 Assert::false(Breakpoints::step(Coroutine::getCurrent(), 'over'));

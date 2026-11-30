@@ -16,11 +16,11 @@ Breakpoints::setHitHandler(static function (array $hit) use (&$hits): void {
 });
 
 // function entry stops before the first statement, after the arguments
-$entry = Breakpoints::add(['kind' => 'function', 'function' => '\\bp_sum']);
+$entry = Breakpoints::add(['kind' => 'function', 'function' => '\bp_sum']);
 Assert::true($entry['verified']);
 $exit = Breakpoints::add(['kind' => 'functionExit', 'function' => 'BP_SUM']);
 Assert::true($exit['verified']);
-$co = Coroutine::run(static fn () => bp_sum(3));
+$co = Coroutine::run(static fn() => bp_sum(3));
 Assert::same($hits[0]['line'], 5);
 Assert::same($co->getDefinedVars(), ['n' => 3]);
 Breakpoints::resume($co);
@@ -73,13 +73,13 @@ try {
 Assert::count($hits, 0);
 
 // killing a coroutine paused at an exception or a line breakpoint
-$co = Coroutine::run(static fn () => bp_throw('kill me'));
+$co = Coroutine::run(static fn() => bp_throw('kill me'));
 Assert::true(Breakpoints::isPaused($co));
 $co->kill();
 Assert::false($co->isAvailable());
 Breakpoints::clear();
 Breakpoints::add(['file' => __DIR__ . '/target.inc', 'line' => 7]);
-$co = Coroutine::run(static fn () => bp_sum(3));
+$co = Coroutine::run(static fn() => bp_sum(3));
 Assert::true(Breakpoints::isPaused($co));
 $co->kill();
 Assert::false($co->isAvailable());

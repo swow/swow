@@ -18,7 +18,7 @@ Breakpoints::setHitHandler(static function (array $hit) use (&$hits): void {
 
 // condition
 $bp = Breakpoints::add(['file' => $file, 'line' => 7, 'condition' => '$i === 3 && $n > 1']);
-$co = Coroutine::run(static fn () => bp_sum(5));
+$co = Coroutine::run(static fn() => bp_sum(5));
 Assert::true(Breakpoints::isPaused($co));
 Assert::same($co->getDefinedVars()['i'], 3);
 Breakpoints::remove($bp['id']);
@@ -66,7 +66,7 @@ Breakpoints::clear();
 // coroutine filter
 $hits = [];
 Breakpoints::add(['file' => $file, 'line' => 7, 'coroutineIds' => [PHP_INT_MAX]]);
-Coroutine::run(static fn () => bp_sum(3));
+Coroutine::run(static fn() => bp_sum(3));
 Assert::count($hits, 0);
 Breakpoints::clear();
 
@@ -81,7 +81,7 @@ foreach ([
     ['function' => 'a::'],
     ['exception' => ''],
 ] as $spec) {
-    Assert::throws(static fn () => Breakpoints::add($spec), ValueError::class);
+    Assert::throws(static fn() => Breakpoints::add($spec), ValueError::class);
 }
 
 echo "Done\n";

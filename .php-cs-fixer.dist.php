@@ -63,6 +63,10 @@ $config
                             __DIR__ . '/ext/tests/swow_closure/multiple_ns.inc',
                             __DIR__ . '/ext/tests/swow_closure/namespaced2.inc',
                             __DIR__ . '/ext/tests/include/lib/CertificateGenerator.php',
+                            // breakpoint tests address these fixtures by line and statement
+                            __DIR__ . '/ext/tests/swow_breakpoint/target.inc',
+                            __DIR__ . '/ext/tests/swow_breakpoint/pending.inc',
+                            __DIR__ . '/ext/tests/swow_breakpoint/resolve.inc',
                             // __wakeup to __unserialize conversion is not valid for this fixture
                             __DIR__ . '/ext/tests/swow_thread/thannel_unserialize_failure.phpt',
                         ] as $excludeFilePath
