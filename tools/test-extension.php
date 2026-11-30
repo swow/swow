@@ -80,8 +80,12 @@ if (!extension_loaded(Swow::class)) {
     $enableSwow = [];
 }
 if (PHP_OS_FAMILY === 'Windows') {
-    // TODO: parallel testing has bugs on Windows
-    $cpuCount = 1;
+    // run-tests.php workers are reliable on Windows (CI runs php-src PHPT with -j there),
+    // and serial runs under OpenCppCoverage spend most of their time attaching to each process.
+    $cpuCount = (int) getenv('NUMBER_OF_PROCESSORS');
+    if ($cpuCount <= 0) {
+        $cpuCount = 4;
+    }
 } else {
     // TODO: use Swow\Cpu module
     $cpuCount = (int) shell_exec("{$workspace}/deps/libcat/tools/cpu_count.sh");
