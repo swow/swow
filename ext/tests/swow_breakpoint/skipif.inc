@@ -13,4 +13,6 @@
 declare(strict_types=1);
 require __DIR__ . '/../include/skipif.php';
 $status = Swow\Debug\Breakpoints::getStatus();
-skip_if(!$status['available'], 'breakpoint engine is unavailable: ' . ($status['reason'] ?? ''));
+// tests that expect the JIT to block the engine set $allowJit
+$jitOnly = ($allowJit ?? false) && str_contains($status['reason'] ?? '', 'JIT');
+skip_if(!$status['available'] && !$jitOnly, 'breakpoint engine is unavailable: ' . ($status['reason'] ?? ''));

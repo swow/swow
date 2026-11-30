@@ -2,8 +2,12 @@
 swow_breakpoint: breakpoints are refused with the hot-function JIT trigger
 --SKIPIF--
 <?php
-require __DIR__ . '/../include/skipif.php';
+// the JIT settings below may already apply here: only a reason other than the JIT skips
+$allowJit = true;
+require __DIR__ . '/skipif.inc';
 skip_if(!extension_loaded('Zend OPcache'), 'opcache is not loaded');
+// opcache built without JIT (e.g. some ZTS builds on macOS arm64) has no opcache.jit directive
+skip_if(ini_get('opcache.jit') === false, 'opcache is built without JIT');
 ?>
 --INI--
 opcache.enable=1
