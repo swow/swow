@@ -1,7 +1,15 @@
 name: tests
 
 #on: [gollum]
-on: [push, pull_request]
+on:
+  push:
+    # Documentation-only pushes cannot change test results.
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
