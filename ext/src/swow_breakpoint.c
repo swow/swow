@@ -618,6 +618,14 @@ static zend_result swow_bp_post_startup(void)
 
 /* {{{ hit notification and pausing */
 
+/* indexed by swow_bp_kind_t - 1; also the names accepted for "kind" */
+static const char *const swow_bp_kind_names[] = { "line", "function", "functionExit", "exception" };
+
+static const char *swow_bp_kind_name(swow_bp_kind_t kind)
+{
+    return swow_bp_kind_names[kind - 1];
+}
+
 static void swow_bp_notify(swow_coroutine_t *s_coroutine, const swow_bp_hit_t *hit, zend_execute_data *frame, const zend_op *opline)
 {
     if (Z_TYPE(SWOW_BP_G(hit_handler)) == IS_UNDEF) {
@@ -626,6 +634,13 @@ static void swow_bp_notify(swow_coroutine_t *s_coroutine, const swow_bp_hit_t *h
     zval z_hit, retval;
     array_init(&z_hit);
     add_assoc_long(&z_hit, "id", hit->id);
+    if (hit->id != 0) {
+        /* the breakpoint may already be gone (maxHits reached): kind is then omitted */
+        const swow_bp_t *bp = zend_hash_index_find_ptr(&SWOW_BP_G(breakpoints), hit->id);
+        if (bp != NULL) {
+            add_assoc_string(&z_hit, "kind", (char *) swow_bp_kind_name(bp->kind));
+        }
+    }
     add_assoc_string(&z_hit, "reason", (char *) hit->reason);
     add_assoc_long(&z_hit, "coroutineId", (zend_long) s_coroutine->coroutine.id);
     if (frame != NULL) {
@@ -1138,6 +1153,35 @@ static zend_string *swow_bp_spec_string(HashTable *spec, const char *key, size_t
     return Z_STR_P(value);
 }
 
+/* Options that accept either a class constant (int) or its name (string):
+ * | spec value                         | result                |
+ * | missing or null                    | 0 (use the default)   |
+ * | 1..count                           | that value            |
+ * | names[i]                           | i + 1                 |
+ * | anything else                      | -1 (invalid)          | */
+static int swow_bp_spec_enum(HashTable *spec, const char *key, size_t key_length, const char *const *names, int count)
+{
+    zval *value = zend_hash_str_find(spec, key, key_length);
+    if (value == NULL || Z_TYPE_P(value) == IS_NULL) {
+        return 0;
+    }
+    if (Z_TYPE_P(value) == IS_LONG) {
+        return Z_LVAL_P(value) >= 1 && Z_LVAL_P(value) <= count ? (int) Z_LVAL_P(value) : -1;
+    }
+    if (Z_TYPE_P(value) == IS_STRING) {
+        for (int i = 0; i < count; i++) {
+            size_t length = strlen(names[i]);
+            /* zend_string_equals_cstr() needs PHP 8.2 */
+            if (Z_STRLEN_P(value) == length && memcmp(Z_STRVAL_P(value), names[i], length) == 0) {
+                return i + 1;
+            }
+        }
+    }
+    return -1;
+}
+
+static const char *const swow_bp_action_names[] = { "pause", "log" };
+
 #define SWOW_BP_SPEC_STRING(key) swow_bp_spec_string(spec, ZEND_STRL(key), &invalid)
 #define SWOW_BP_SPEC_FAIL(message) do { \
     zend_argument_value_error(1, message); \
@@ -1152,30 +1196,23 @@ static swow_bp_t *swow_bp_create(zval *z_spec)
     zend_hash_init(&bp->traps, 4, NULL, NULL, 0);
     ZVAL_COPY(&bp->spec, z_spec);
 
-    zend_string *kind = SWOW_BP_SPEC_STRING("kind");
     zend_string *file = SWOW_BP_SPEC_STRING("file");
     zend_string *function = SWOW_BP_SPEC_STRING("function");
     zend_string *exception = SWOW_BP_SPEC_STRING("exception");
     zend_string *condition = SWOW_BP_SPEC_STRING("condition");
     zend_string *hit_condition = SWOW_BP_SPEC_STRING("hitCondition");
-    zend_string *action = SWOW_BP_SPEC_STRING("action");
     zend_string *log_message = SWOW_BP_SPEC_STRING("logMessage");
     if (invalid) {
         SWOW_BP_SPEC_FAIL("string options must be non-empty strings");
     }
 
-    if (kind == NULL) {
+    int kind = swow_bp_spec_enum(spec, ZEND_STRL("kind"), swow_bp_kind_names, 4);
+    if (kind == 0) {
         bp->kind = function != NULL ? SWOW_BP_KIND_FUNCTION : exception != NULL ? SWOW_BP_KIND_EXCEPTION : SWOW_BP_KIND_LINE;
-    } else if (zend_string_equals_literal(kind, "line")) {
-        bp->kind = SWOW_BP_KIND_LINE;
-    } else if (zend_string_equals_literal(kind, "function")) {
-        bp->kind = SWOW_BP_KIND_FUNCTION;
-    } else if (zend_string_equals_literal(kind, "functionExit")) {
-        bp->kind = SWOW_BP_KIND_FUNCTION_EXIT;
-    } else if (zend_string_equals_literal(kind, "exception")) {
-        bp->kind = SWOW_BP_KIND_EXCEPTION;
+    } else if (kind > 0) {
+        bp->kind = (swow_bp_kind_t) kind;
     } else {
-        SWOW_BP_SPEC_FAIL("kind must be one of \"line\", \"function\", \"functionExit\" or \"exception\"");
+        SWOW_BP_SPEC_FAIL("kind must be a KIND_* constant or one of \"line\", \"function\", \"functionExit\" or \"exception\"");
     }
 
     if (bp->kind == SWOW_BP_KIND_LINE) {
@@ -1217,15 +1254,13 @@ static swow_bp_t *swow_bp_create(zval *z_spec)
         }
     }
 
-    if (action == NULL || zend_string_equals_literal(action, "pause")) {
-        bp->action = SWOW_BP_ACTION_PAUSE;
-    } else if (zend_string_equals_literal(action, "log")) {
-        bp->action = SWOW_BP_ACTION_LOG;
-        if (log_message == NULL) {
-            SWOW_BP_SPEC_FAIL("log breakpoints require \"logMessage\"");
-        }
-    } else {
-        SWOW_BP_SPEC_FAIL("action must be \"pause\" or \"log\"");
+    int action = swow_bp_spec_enum(spec, ZEND_STRL("action"), swow_bp_action_names, 2);
+    if (action < 0) {
+        SWOW_BP_SPEC_FAIL("action must be an ACTION_* constant, \"pause\" or \"log\"");
+    }
+    bp->action = action == 0 ? SWOW_BP_ACTION_PAUSE : (swow_bp_action_t) action;
+    if (bp->action == SWOW_BP_ACTION_LOG && log_message == NULL) {
+        SWOW_BP_SPEC_FAIL("log breakpoints require \"logMessage\"");
     }
 
     zend_string *error = NULL;
@@ -1274,16 +1309,6 @@ failed:
 
 #undef SWOW_BP_SPEC_STRING
 #undef SWOW_BP_SPEC_FAIL
-
-static const char *swow_bp_kind_name(swow_bp_kind_t kind)
-{
-    switch (kind) {
-        case SWOW_BP_KIND_LINE: return "line";
-        case SWOW_BP_KIND_FUNCTION: return "function";
-        case SWOW_BP_KIND_FUNCTION_EXIT: return "functionExit";
-        default: return "exception";
-    }
-}
 
 static void swow_bp_add_state(zval *array, const swow_bp_t *bp)
 {
@@ -1508,29 +1533,30 @@ static PHP_METHOD(Swow_Debug_Breakpoints, resume)
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_Debug_Breakpoints_step, 0, 2, _IS_BOOL, 0)
     ZEND_ARG_OBJ_INFO(0, coroutine, Swow\\Coroutine, 0)
-    ZEND_ARG_TYPE_INFO(0, mode, IS_STRING, 0)
+    ZEND_ARG_TYPE_MASK(0, mode, MAY_BE_LONG|MAY_BE_STRING, NULL)
 ZEND_END_ARG_INFO()
 
 static PHP_METHOD(Swow_Debug_Breakpoints, step)
 {
     zval *z_coroutine;
-    zend_string *z_mode;
+    zend_string *mode_name;
+    zend_long mode_value;
     zend_execute_data *frame;
     swow_bp_step_mode_t mode;
 
     ZEND_PARSE_PARAMETERS_START(2, 2)
         Z_PARAM_OBJECT_OF_CLASS(z_coroutine, swow_coroutine_ce)
-        Z_PARAM_STR(z_mode)
+        Z_PARAM_STR_OR_LONG(mode_name, mode_value)
     ZEND_PARSE_PARAMETERS_END();
 
-    if (zend_string_equals_literal(z_mode, "into")) {
+    if (mode_name == NULL ? mode_value == SWOW_BP_STEP_INTO : zend_string_equals_literal(mode_name, "into")) {
         mode = SWOW_BP_STEP_INTO;
-    } else if (zend_string_equals_literal(z_mode, "over")) {
+    } else if (mode_name == NULL ? mode_value == SWOW_BP_STEP_OVER : zend_string_equals_literal(mode_name, "over")) {
         mode = SWOW_BP_STEP_OVER;
-    } else if (zend_string_equals_literal(z_mode, "out")) {
+    } else if (mode_name == NULL ? mode_value == SWOW_BP_STEP_OUT : zend_string_equals_literal(mode_name, "out")) {
         mode = SWOW_BP_STEP_OUT;
     } else {
-        zend_argument_value_error(2, "must be \"into\", \"over\" or \"out\"");
+        zend_argument_value_error(2, "must be a STEP_* constant, \"into\", \"over\" or \"out\"");
         RETURN_THROWS();
     }
     swow_coroutine_t *s_coroutine = swow_bp_paused_coroutine(z_coroutine, &frame);
@@ -1644,6 +1670,16 @@ zend_result swow_breakpoint_module_init(INIT_FUNC_ARGS)
         swow_create_object_deny, NULL, 0
     );
     swow_breakpoints_ce->ce_flags |= ZEND_ACC_FINAL;
+    /* kind, action and step mode also accept the names ("line", "log", "into", ...) */
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("KIND_LINE"), SWOW_BP_KIND_LINE);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("KIND_FUNCTION_ENTRY"), SWOW_BP_KIND_FUNCTION);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("KIND_FUNCTION_EXIT"), SWOW_BP_KIND_FUNCTION_EXIT);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("KIND_EXCEPTION"), SWOW_BP_KIND_EXCEPTION);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("ACTION_PAUSE"), SWOW_BP_ACTION_PAUSE);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("ACTION_LOG"), SWOW_BP_ACTION_LOG);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("STEP_INTO"), SWOW_BP_STEP_INTO);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("STEP_OVER"), SWOW_BP_STEP_OVER);
+    zend_declare_class_constant_long(swow_breakpoints_ce, ZEND_STRL("STEP_OUT"), SWOW_BP_STEP_OUT);
 
     if (swow_bp_trap_module_init() != SUCCESS) {
         return FAILURE;

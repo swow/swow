@@ -4112,13 +4112,23 @@ namespace Swow\Debug
      */
     final class Breakpoints
     {
+        public const KIND_LINE = 1;
+        public const KIND_FUNCTION_ENTRY = 2;
+        public const KIND_FUNCTION_EXIT = 3;
+        public const KIND_EXCEPTION = 4;
+        public const ACTION_PAUSE = 1;
+        public const ACTION_LOG = 2;
+        public const STEP_INTO = 1;
+        public const STEP_OVER = 2;
+        public const STEP_OUT = 3;
+
         /** @return array{'available': bool, 'reason': string|null, 'vmKind': string, 'jit': bool} */
         public static function getStatus(): array { }
 
         /**
          * Add a breakpoint. A breakpoint whose code is not loaded yet stays unverified until the file is compiled.
          *
-         * @param array{'kind'?: 'line'|'function'|'functionExit'|'exception', 'file'?: string, 'line'?: int, 'function'?: string, 'exception'?: string, 'condition'?: string, 'hitCondition'?: string, 'coroutineIds'?: array<int>, 'action'?: 'pause'|'log', 'logMessage'?: string, 'maxHits'?: int} $spec
+         * @param array{'kind'?: self::KIND_*|'line'|'function'|'functionExit'|'exception', 'file'?: string, 'line'?: int, 'function'?: string, 'exception'?: string, 'condition'?: string, 'hitCondition'?: string, 'coroutineIds'?: array<int>, 'action'?: self::ACTION_*|'pause'|'log', 'logMessage'?: string, 'maxHits'?: int} $spec
          * @return array{'id': int, 'verified': bool, 'line': int|null, 'message': string|null}
          */
         public static function add(array $spec): array { }
@@ -4131,7 +4141,7 @@ namespace Swow\Debug
         public static function list(): array { }
 
         /**
-         * The handler receives one array: id, reason, coroutineId, file, line, function, hitCount, and logMessage, error or exception when they apply.
+         * The handler receives one array: id, kind (breakpoint hits), reason, coroutineId, file, line, function, hitCount, and logMessage, error or exception when they apply.
          *
          * @param null|callable(array<string, mixed>): void $handler
          */
@@ -4141,8 +4151,8 @@ namespace Swow\Debug
 
         public static function resume(\Swow\Coroutine $coroutine): bool { }
 
-        /** @param 'into'|'over'|'out' $mode */
-        public static function step(\Swow\Coroutine $coroutine, string $mode): bool { }
+        /** @param self::STEP_*|'into'|'over'|'out' $mode */
+        public static function step(\Swow\Coroutine $coroutine, string|int $mode): bool { }
 
         public static function isPaused(\Swow\Coroutine $coroutine): bool { }
 
