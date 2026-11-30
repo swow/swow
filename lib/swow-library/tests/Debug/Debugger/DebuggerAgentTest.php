@@ -395,6 +395,18 @@ final class DebuggerAgentTest extends TestCase
         $this->assertCount(1, $defaults->transports);
     }
 
+    public function testUnixSocketTransportFailsToStartWithoutUnixSockets(): void
+    {
+        if (UnixSocketTransport::isSupported()) {
+            $this->markTestSkipped('Unix domain sockets are supported on this platform');
+        }
+        // start() reports the failure on STDERR and leaves the process running without SDB
+        $agent = DebuggerAgent::start(new DebuggerAgentConfig(transports: [new UnixSocketTransport($this->dir)], audit: false));
+        $this->assertNull($agent);
+        $this->assertNull(DebuggerAgent::getInstance());
+        $this->assertFileDoesNotExist($this->dir);
+    }
+
     public function testStopRemovesTheEndpoint(): void
     {
         $this->skipWithoutUnixSocket();
