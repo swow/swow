@@ -82,7 +82,10 @@ final class DebuggerAgentTest extends TestCase
         $agent = DebuggerAgent::start(new DebuggerAgentConfig(
             level: $level,
             requireElevation: $requireElevation,
-            transports: $transports ?: [new UnixSocketTransport($this->dir)],
+            transports: $transports ?: [
+                // Windows has no Unix domain sockets, so the protocol tests run over loopback TCP there
+                UnixSocketTransport::isSupported() ? new UnixSocketTransport($this->dir) : new TcpTransport('127.0.0.1', 0),
+            ],
             audit: false,
         ));
         $this->assertNotNull($agent);
@@ -98,11 +101,23 @@ final class DebuggerAgentTest extends TestCase
         return $transport;
     }
 
-    private function connect(DebuggerAgent $agent): StreamClientConnection
+    private function address(DebuggerAgent $agent): string
     {
         $transport = $agent->getConfig()->transports[0];
-        $address = $transport instanceof UnixSocketTransport ? 'unix://' . $transport->getPath() : 'tcp://' . $transport->describe()['address'];
-        $connection = new StreamClientConnection($address, 10);
+
+        return $transport instanceof UnixSocketTransport ? 'unix://' . $transport->getPath() : 'tcp://' . $transport->describe()['address'];
+    }
+
+    private function skipWithoutUnixSocket(): void
+    {
+        if (!UnixSocketTransport::isSupported()) {
+            $this->markTestSkipped('Unix domain sockets are not supported on this platform');
+        }
+    }
+
+    private function connect(DebuggerAgent $agent): StreamClientConnection
+    {
+        $connection = new StreamClientConnection($this->address($agent), 10);
         $connection->initialize(['client' => ['name' => 'phpunit']]);
 
         return $connection;
@@ -116,11 +131,14 @@ final class DebuggerAgentTest extends TestCase
     public function testInitializeDescribesTheUnitAndListsCoroutines(): void
     {
         $agent = $this->startAgent();
-        $units = Endpoints::listUnits($this->dir);
-        $this->assertCount(1, $units);
-        $this->assertTrue($units[0]['alive']);
-        $this->assertSame(getmypid(), $units[0]['pid']);
-        $this->assertSame('unix://' . $this->unixTransport($agent)->getPath(), Endpoints::resolve(null, null, null, $this->dir));
+        // unit metadata files are published next to the Unix socket only
+        if (UnixSocketTransport::isSupported()) {
+            $units = Endpoints::listUnits($this->dir);
+            $this->assertCount(1, $units);
+            $this->assertTrue($units[0]['alive']);
+            $this->assertSame(getmypid(), $units[0]['pid']);
+            $this->assertSame('unix://' . $this->unixTransport($agent)->getPath(), Endpoints::resolve(null, null, null, $this->dir));
+        }
 
         $connection = $this->connect($agent);
         $initialize = $connection->getInitializeResult();
@@ -225,7 +243,7 @@ final class DebuggerAgentTest extends TestCase
     public function testProtocolErrors(): void
     {
         $agent = $this->startAgent();
-        $stream = stream_socket_client('unix://' . $this->unixTransport($agent)->getPath());
+        $stream = stream_socket_client($this->address($agent));
         $request = static function (string $line) use ($stream): array {
             fwrite($stream, $line . "\n");
 
@@ -379,6 +397,7 @@ final class DebuggerAgentTest extends TestCase
 
     public function testStopRemovesTheEndpoint(): void
     {
+        $this->skipWithoutUnixSocket();
         $agent = $this->startAgent();
         $path = $this->unixTransport($agent)->getPath();
         $this->assertFileExists($path);

@@ -20,6 +20,7 @@ use Swow\Socket;
 use Swow\Stream\EofStream;
 
 use function chmod;
+use function defined;
 use function file_exists;
 use function file_put_contents;
 use function getenv;
@@ -60,6 +61,12 @@ class UnixSocketTransport extends SocketTransport
     {
     }
 
+    /** Swow defines Socket::TYPE_UNIX only where libcat supports Unix domain sockets (not on Windows) */
+    public static function isSupported(): bool
+    {
+        return defined(Socket::class . '::TYPE_UNIX');
+    }
+
     public static function getDefaultDirectory(): string
     {
         $dir = getenv('SWOW_SDB_DIR');
@@ -87,6 +94,9 @@ class UnixSocketTransport extends SocketTransport
 
     protected function listen(DebuggerAgent $agent): EofStream
     {
+        if (!static::isSupported()) {
+            throw new DebuggerException('SDB Unix socket transport is not supported on this platform, configure a TCP transport instead (e.g. SWOW_SDB_TRANSPORTS=tcp://127.0.0.1:0)');
+        }
         $dir = $this->getDirectory();
         if (!is_dir($dir) && !@mkdir($dir, 0700, true) && !is_dir($dir)) {
             throw new DebuggerException("Unable to create SDB directory {$dir}");
