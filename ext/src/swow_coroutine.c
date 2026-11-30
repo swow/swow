@@ -1207,8 +1207,16 @@ SWOW_API zend_long swow_coroutine_get_trace_depth(const swow_coroutine_t *s_coro
     return depth;
 }
 
-#define SWOW_COROUTINE_CHECK_CALL_INFO(failure) do { \
-    if (UNEXPECTED(ZEND_CALL_INFO(EG(current_execute_data)) & ZEND_CALL_DYNAMIC)) { \
+/* Like get_defined_vars() and extract() (zend_forbid_dynamic_call()), these
+ * methods refuse to be called dynamically on the running coroutine: through
+ * call_user_func() they would act on the scope of the wrong caller. Only the
+ * frame of the method call matters; the inspected frame may well have been
+ * called dynamically, e.g. a coroutine entry or any callback entered through
+ * zend_call_function(), and its variables are read the same way.
+ * Must run before SWOW_COROUTINE_EXECUTE_START() switches the frame. */
+#define SWOW_COROUTINE_CHECK_CALL_INFO(s_coroutine, failure) do { \
+    if (UNEXPECTED((s_coroutine) == swow_coroutine_get_current() && \
+                   (ZEND_CALL_INFO(EG(current_execute_data)) & ZEND_CALL_DYNAMIC))) { \
         cat_update_last_error(CAT_EPERM, "Coroutine executor is dynamic"); \
         failure; \
     } \
@@ -1219,19 +1227,13 @@ SWOW_API HashTable *swow_coroutine_get_defined_vars(swow_coroutine_t *s_coroutin
     HashTable *symbol_table;
 
     SWOW_COROUTINE_SHOULD_BE_IN_EXECUTING(s_coroutine, cat_true, return NULL);
+    SWOW_COROUTINE_CHECK_CALL_INFO(s_coroutine, return NULL);
 
     SWOW_COROUTINE_EXECUTE_START(s_coroutine, level) {
-        SWOW_COROUTINE_CHECK_CALL_INFO(goto _error);
-
         symbol_table = zend_rebuild_symbol_table();
 
         if (EXPECTED(symbol_table != NULL)) {
             symbol_table = zend_array_dup(symbol_table);
-        }
-
-        if (0) {
-            _error:
-            symbol_table = NULL;
         }
     } SWOW_COROUTINE_EXECUTE_END();
 
@@ -1243,11 +1245,11 @@ SWOW_API cat_bool_t swow_coroutine_set_local_var(swow_coroutine_t *s_coroutine, 
     cat_bool_t ret;
 
     SWOW_COROUTINE_SHOULD_BE_IN_EXECUTING(s_coroutine, cat_true, return cat_false);
+    SWOW_COROUTINE_CHECK_CALL_INFO(s_coroutine, return cat_false);
 
     SWOW_COROUTINE_EXECUTE_START(s_coroutine, level) {
         int error;
 
-        SWOW_COROUTINE_CHECK_CALL_INFO(goto _error);
         Z_TRY_ADDREF_P(value);
 
         error = zend_set_local_var(name, value, force);
@@ -1255,7 +1257,6 @@ SWOW_API cat_bool_t swow_coroutine_set_local_var(swow_coroutine_t *s_coroutine, 
         if (UNEXPECTED(error != SUCCESS)) {
             Z_TRY_DELREF_P(value);
             cat_update_last_error(CAT_EINVAL, "Set var '%.*s' failed by unknown reason", (int) ZSTR_LEN(name), ZSTR_VAL(name));
-            _error:
             ret = cat_false;
         } else {
             ret = cat_true;

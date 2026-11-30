@@ -24,6 +24,7 @@ spl_autoload_register(static function (string $class): void {
     echo Coroutine::getCurrent()->getTraceAsString(), "\n\n";
 
     var_dump(Coroutine::getCurrent()->getDefinedVars(0)['class']);
+    // level 1 is this autoloader itself, called dynamically by the engine
     var_dump(Coroutine::getCurrent()->getDefinedVars(1));
     var_dump(Coroutine::getCurrent()->getDefinedVars(2)['tip']);
     var_dump(Coroutine::getCurrent()->getDefinedVars(3)['tip']);
@@ -81,7 +82,9 @@ string(19) "TestGetExecutedInfo"
 #6 {main}
 
 string(19) "TestGetExecutedInfo"
-array(0) {
+array(1) {
+  ["class"]=>
+  string(19) "TestGetExecutedInfo"
 }
 string(6) "I am C"
 string(6) "I am C"
