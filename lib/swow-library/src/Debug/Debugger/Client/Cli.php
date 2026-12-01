@@ -61,7 +61,7 @@ Commands:
   repl                           interactive console (old SDB commands)
 
 Options:
-  --dir DIR          directory of Unix socket endpoints (default: $SWOW_SDB_DIR or <tmp>/swow-sdb)
+  --dir DIR          endpoint directory: unit records and Unix sockets (default: $SWOW_SDB_DIR or <tmp>/swow-sdb)
   --unit PID[:TID]   which unit to talk to when several run
   --socket PATH      connect to this Unix socket
   --tcp HOST:PORT    connect over TCP (when the agent enables it)
@@ -69,6 +69,11 @@ Options:
   --json             print raw JSON
   --reason TEXT      why you connect, written to the audit log
   --source-map FILE  JSON {"/container/path": "/host/path"} (default: $SDB_SOURCE_MAP)
+
+Notes:
+  Start the process to debug with opcache.optimization_level=0: the opcache optimizer drops
+  variables that are never read again and merges statements, so variables and line breakpoints
+  may differ from the source. sdb prints a warning when it connects to such a process.
 
 Examples:
   kubectl exec <pod> -- php -n vendor/bin/sdb snapshot --all-units --json
@@ -227,7 +232,10 @@ USAGE;
         }
         $address = Endpoints::resolve($this->option('socket'), $this->option('tcp'), $this->option('unit'), $this->option('dir'));
         $connection = new StreamClientConnection($address, $timeout ?? (float) ($this->option('timeout') ?? 30));
-        $connection->initialize($this->clientInfo() + ['events' => $events]);
+        $result = $connection->initialize($this->clientInfo() + ['events' => $events]);
+        foreach ((array) ($result['warnings'] ?? []) as $warning) {
+            fwrite(STDERR, "sdb: warning: {$warning}\n");
+        }
 
         return $this->connection = $connection;
     }

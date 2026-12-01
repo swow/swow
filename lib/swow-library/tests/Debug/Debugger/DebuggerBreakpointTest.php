@@ -31,8 +31,6 @@ use Swow\Stream\EofStream;
 use Throwable;
 
 use function array_column;
-use function array_filter;
-use function array_values;
 use function class_exists;
 use function file;
 use function getmypid;
@@ -313,6 +311,16 @@ final class DebuggerBreakpointTest extends TestCase
         $this->assertSame(11, $result);
     }
 
+    public function testEngineWarningsReachTheClient(): void
+    {
+        $connection = $this->connect();
+        // e.g. the opcache optimizer: on unless the process runs with opcache.optimization_level=0
+        $warning = (BreakpointBridge::ENGINE_CLASS)::getStatus()['warning'];
+        $expected = $warning === null ? [] : [$warning];
+        $this->assertSame($expected, $connection->getInitializeResult()['warnings']);
+        $this->assertSame($expected, $connection->call('snapshot.get')['units'][0]['warnings']);
+    }
+
     public function testPauseAndResumeACoroutine(): void
     {
         $connection = $this->connect();
@@ -323,10 +331,11 @@ final class DebuggerBreakpointTest extends TestCase
         $this->assertSame('pause', $paused['reason']);
         $this->assertSame($worker->getId(), $paused['coroutineId']);
         $this->assertSame(self::class . '::loop', $paused['frame']['function']);
-        // a coroutine paused from outside was waiting in an internal call (usleep), which may still be frame 0
+        // the engine stops after the internal call it was waiting in (usleep): frame 0 is the business frame again;
+        // where exactly depends on the PHP version (8.4+: that call's line, 8.2/8.3: the next interrupt check)
         $frames = $connection->call('coroutine.frames', ['id' => $worker->getId()])['frames'];
-        $userFrames = array_values(array_filter($frames, static fn(array $frame): bool => !$frame['internal']));
-        $this->assertSame(self::class . '::loop', $userFrames[0]['function']);
+        $this->assertSame(self::class . '::loop', $frames[0]['function']);
+        $this->assertFalse($frames[0]['internal']);
         $this->assertTrue($connection->call('coroutine.resume', ['id' => $worker->getId()])['resumed']);
         $this->assertFalse($connection->call('coroutine.get', ['id' => $worker->getId()])['debug']['paused']);
     }

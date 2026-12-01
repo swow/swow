@@ -109,6 +109,8 @@ final class SessionMethods extends AbstractMethods
                 'breakpoints' => (bool) $engine['available'],
             ],
             'breakpointEngine' => $engine,
+            // shown once by `sdb` when it connects
+            'warnings' => $this->agent->getBreakpoints()->getWarnings(),
             'limits' => [
                 'maxMessageBytes' => $config->maxMessageBytes,
                 'maxSessions' => $config->maxSessions,

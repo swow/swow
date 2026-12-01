@@ -73,7 +73,7 @@ final class BreakpointBridge
      * | jit         | opcache.jit is on; JIT-compiled code would skip every trap      |
      * | unsupported | the platform, VM kind or CPU is not supported (e.g. Windows)    |
      *
-     * @return array{available: bool, reason: string|null, cause: string|null, vmKind?: string, jit?: bool}
+     * @return array{available: bool, reason: string|null, cause: string|null, vmKind?: string, jit?: bool, optimizer?: bool, warning?: string|null}
      */
     public function getStatus(): array
     {
@@ -92,6 +92,20 @@ final class BreakpointBridge
         $status['cause'] = $status['available'] ? null : (($status['jit'] ?? false) ? 'jit' : 'unsupported');
 
         return $status;
+    }
+
+    /**
+     * Conditions the client should know about although nothing is unavailable,
+     * e.g. the opcache optimizer: it drops stores to variables that are never read again
+     * and merges statements, so variables and line breakpoints may differ from the source.
+     *
+     * @return string[]
+     */
+    public function getWarnings(): array
+    {
+        $warning = $this->getStatus()['warning'] ?? null;
+
+        return is_string($warning) && $warning !== '' ? [$warning] : [];
     }
 
     public function isAvailable(): bool

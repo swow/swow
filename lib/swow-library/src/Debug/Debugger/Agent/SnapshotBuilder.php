@@ -106,6 +106,8 @@ final class SnapshotBuilder
         $unitDocument = [
             'unit' => $unit,
             'responsive' => true,
+            // e.g. the opcache optimizer: variables that are never read again may be missing
+            'warnings' => $this->agent->getBreakpoints()->getWarnings(),
             'captureCostMs' => 0.0,
             'truncated' => false,
             'coverage' => [

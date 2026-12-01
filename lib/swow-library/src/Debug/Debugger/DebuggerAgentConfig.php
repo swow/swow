@@ -65,6 +65,11 @@ use function trim;
  *
  * The level ceiling can not be raised over the protocol at runtime:
  * the ceiling is the boundary the operator configured.
+ *
+ * Start a process meant for debugging with `opcache.optimization_level=0`. The opcache optimizer
+ * removes stores to variables that are never read again and merges statements, so those variables
+ * are missing from frame.variables and line breakpoints may not stop where the source says.
+ * The agent reports it as a warning in initialize and snapshot.get; `sdb` prints it when it connects.
  */
 class DebuggerAgentConfig
 {
