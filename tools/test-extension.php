@@ -55,6 +55,69 @@ PHP,
 PHP,
         $runTestsContents,
     );
+    // A hung test must still hit the per-test timeout and must not outlive it:
+    // | Defect in upstream system_with_timeout()                     | Fix                                   |
+    // | stderr is readable but the loop blocks in a read of stdout   | read only ready pipes (same fix as    |
+    // |                                                              | .github/workflows/php-src-runner-timeout.patch) |
+    // | Windows wraps tests in `start /b /wait`, so terminating the  | end the whole process tree            |
+    // | shell leaves php.exe holding the test files and the pipes    |                                       |
+    // Without these a hung watchdog test on Windows made the retry fail with "Permission denied" and then
+    // blocked the whole step until the job was cancelled.
+    $timeoutFixes = [
+        <<<'PHP'
+            if ($captureStdOut) {
+                $line = fread($pipes[1], 8192);
+            } elseif ($captureStdErr) {
+                $line = fread($pipes[2], 8192);
+            } else {
+                $line = '';
+            }
+            if (strlen($line) == 0) {
+                /* EOF */
+                break;
+            }
+PHP => <<<'PHP'
+            if ($captureStdOut && isset($r[1])) {
+                $line = fread($pipes[1], 8192);
+            } elseif ($captureStdErr && isset($r[2])) {
+                $line = fread($pipes[2], 8192);
+                // Callers merge captured stderr into stdout; preserve stdout-priority capture.
+                if ($captureStdOut && strlen($line) != 0) {
+                    continue;
+                }
+            } else {
+                $line = '';
+            }
+            if (strlen($line) == 0) {
+                /* EOF on one pipe must not cause a blocking read of another. */
+                foreach ($r as $key => $pipe) {
+                    if (feof($pipe)) {
+                        unset($pipes[$key]);
+                    }
+                }
+                if (!$pipes) {
+                    break;
+                }
+                continue;
+            }
+PHP,
+        <<<'PHP'
+            proc_terminate($proc, 9);
+            return $data;
+PHP => <<<'PHP'
+            if (IS_WINDOWS) {
+                exec('taskkill /T /F /PID ' . proc_get_status($proc)['pid'] . ' >NUL 2>&1');
+            }
+            proc_terminate($proc, 9);
+            return $data;
+PHP,
+    ];
+    foreach ($timeoutFixes as $search => $replace) {
+        $runTestsContents = str_replace($search, $replace, $runTestsContents, $count);
+        if ($count !== 1) {
+            warn('run-tests.php changed upstream, a hung test may not be stopped by its timeout; update tools/test-extension.php');
+        }
+    }
     file_put_contents($runTestsXPath, $runTestsContents);
 }
 
