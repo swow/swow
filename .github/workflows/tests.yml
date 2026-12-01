@@ -235,6 +235,8 @@ jobs:
         env:
           TEST_SWOW_HTTP2: '1'
         continue-on-error: true
+        # Normal runs take under 2 minutes; end a hung run instead of waiting for the job limit.
+        timeout-minutes: 10
         run: |
           TEST_SWOW_POSTGRESQL=1 composer test-extension .
 
@@ -421,6 +423,8 @@ jobs:
         env:
           TEST_SWOW_HTTP2: '1'
         continue-on-error: true
+        # Normal runs take under 2 minutes; end a hung run instead of waiting for the job limit.
+        timeout-minutes: 10
         run: |
           TEST_SWOW_POSTGRESQL=1 composer test-extension .
 
@@ -663,6 +667,8 @@ jobs:
         env:
           TEST_SWOW_HTTP2: '1'
         continue-on-error: true
+        # Normal runs take 3 to 9 minutes under coverage; end a hung run instead of waiting for the job limit.
+        timeout-minutes: 15
         run: |
           & "${env:PGBIN}\initdb.exe" --locale=C -E UTF-8 -U postgres "C:\pgsqldata"
           & "${env:PGBIN}\pg_ctl.exe" -D "C:\pgsqldata" start
