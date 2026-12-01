@@ -4122,7 +4122,11 @@ namespace Swow\Debug
         public const STEP_OVER = 2;
         public const STEP_OUT = 3;
 
-        /** @return array{'available': bool, 'reason': string|null, 'vmKind': string, 'jit': bool} */
+        /**
+         * The opcache optimizer removes dead stores and merges statements, so line breakpoints and variables may differ from the source: 'optimizer' and 'warning' report it without making breakpoints unavailable. A process meant for debugging sets opcache.optimization_level=0.
+         *
+         * @return array{'available': bool, 'reason': string|null, 'vmKind': string, 'jit': bool, 'optimizer': bool, 'warning': string|null}
+         */
         public static function getStatus(): array { }
 
         /**

@@ -61,6 +61,10 @@ const char *swow_bp_trap_vm_kind_name(void);
 /* JIT-compiled code bypasses opline handlers, so traps are refused while
  * the JIT may be active (see swow_bp_trap_jit_enabled() for the rule). */
 bool swow_bp_trap_jit_enabled(void);
+/* The opcache optimizer removes dead stores and merges statements, so line
+ * breakpoints and variables may not match the source; breakpoints still work.
+ * A debuggable process sets opcache.optimization_level=0. */
+bool swow_bp_trap_optimizer_enabled(void);
 /* Install a trap on opline; on success *original receives the handler that
  * the trap displaces. Arms are reference counted across processes/threads. */
 bool swow_bp_trap_arm(zend_op *opline, swow_bp_handler_t *original, const char **error);

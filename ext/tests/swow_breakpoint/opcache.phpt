@@ -11,6 +11,7 @@ opcache.enable=1
 opcache.enable_cli=1
 opcache.jit=0
 opcache.protect_memory=1
+opcache.optimization_level=0x7FFEBFFF
 --FILE--
 <?php
 require __DIR__ . '/../include/bootstrap.php';
@@ -19,6 +20,11 @@ require __DIR__ . '/target.inc';
 use Swow\Debug\Breakpoints;
 
 Assert::true(opcache_is_script_cached(__DIR__ . '/target.inc'));
+// the optimizer gives a warning, breakpoints stay available
+$status = Breakpoints::getStatus();
+Assert::true($status['available']);
+Assert::true($status['optimizer']);
+Assert::contains($status['warning'], 'opcache.optimization_level=0');
 $file = __DIR__ . '/target.inc';
 $hits = [];
 Breakpoints::setHitHandler(static function (array $hit) use (&$hits): void {

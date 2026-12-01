@@ -377,7 +377,8 @@ const char *swow_bp_trap_vm_kind_name(void)
  * itself off at startup, because a trap in JIT-compiled code silently never
  * fires (and arming under the hot-function trigger was seen to hang).
  */
-bool swow_bp_trap_jit_enabled(void)
+/* Whether opcache compiles scripts in this SAPI at all. */
+static bool swow_bp_trap_opcache_enabled(void)
 {
     if (zend_get_extension("Zend OPcache") == NULL) {
         return false;
@@ -387,6 +388,25 @@ bool swow_bp_trap_jit_enabled(void)
     }
     if ((strcmp(sapi_module.name, "cli") == 0 || strcmp(sapi_module.name, "phpdbg") == 0) &&
         !SWOW_BP_INI_LONG("opcache.enable_cli")) {
+        return false;
+    }
+    return true;
+}
+
+bool swow_bp_trap_optimizer_enabled(void)
+{
+    if (!swow_bp_trap_opcache_enabled()) {
+        return false;
+    }
+    /* a bit mask usually written in hex ("0x7FFEBFFF"), which zend_ini_long()
+     * would read as 0 */
+    const char *level = zend_ini_string("opcache.optimization_level", sizeof("opcache.optimization_level") - 1, 0);
+    return level != NULL && strtoul(level, NULL, 0) != 0;
+}
+
+bool swow_bp_trap_jit_enabled(void)
+{
+    if (!swow_bp_trap_opcache_enabled()) {
         return false;
     }
     if (SWOW_BP_INI_LONG("opcache.jit_buffer_size") <= 0) {

@@ -54,6 +54,7 @@
 
 #define SWOW_BP_KEY(pointer) ((zend_ulong) (uintptr_t) (pointer))
 #define SWOW_BP_JIT_MESSAGE  "opcache.jit is enabled; code compiled by JIT bypasses breakpoints"
+#define SWOW_BP_OPTIMIZER_MESSAGE "the opcache optimizer is enabled; removed dead stores and merged statements may make line breakpoints and variables differ from the source, set opcache.optimization_level=0 in the process to debug"
 
 typedef enum swow_bp_kind_e {
     SWOW_BP_KIND_LINE = 1,
@@ -1414,6 +1415,14 @@ static PHP_METHOD(Swow_Debug_Breakpoints, getStatus)
     }
     add_assoc_string(return_value, "vmKind", (char *) swow_bp_trap_vm_kind_name());
     add_assoc_bool(return_value, "jit", jit);
+    /* a warning, not unavailability: breakpoints work, but may not match the source */
+    bool optimizer = swow_bp_trap_optimizer_enabled();
+    add_assoc_bool(return_value, "optimizer", optimizer);
+    if (optimizer) {
+        add_assoc_string(return_value, "warning", SWOW_BP_OPTIMIZER_MESSAGE);
+    } else {
+        add_assoc_null(return_value, "warning");
+    }
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_Debug_Breakpoints_add, 0, 1, IS_ARRAY, 0)
