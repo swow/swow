@@ -30,14 +30,15 @@ WaitReference::wait($wr);
 $recent = Watchdog::getRecentEvents();
 Watchdog::stop();
 
-$syscall = null;
-/* a slow machine may also report a short stall of another coroutine */
-foreach ($events as $event) {
-    if ($event['type'] === 'syscall' && $event['coroutineId'] === $blocker->getId()) {
-        $syscall = $event;
-    }
-}
-Assert::notNull($syscall);
+/* a slow machine may also report a short stall of another coroutine, but
+ * the block itself is reported exactly once, even when it ends while the
+ * watchdog thread is inside an alert of it */
+$syscalls = array_values(array_filter(
+    $events,
+    static fn(array $event): bool => $event['type'] === 'syscall' && $event['coroutineId'] === $blocker->getId()
+));
+Assert::count($syscalls, 1);
+$syscall = $syscalls[0];
 Assert::same($syscall['delivery'], 'deferred');
 Assert::greaterThanEq($syscall['blockedNs'], 200 * 1000 * 1000);
 /* since PHP 8.4 (php-src #14627) the VM checks interrupts while the internal

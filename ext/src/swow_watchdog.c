@@ -282,6 +282,29 @@ static cat_bool_t swow_watchdog_read_execute_location(swow_watchdog_t *s_watchdo
     return swow_watchdog_read_text(&s_watchdog->location_seq, s_watchdog->location, buffer, size);
 }
 
+/* On the watchdog thread: mark the block starting at start as pending once,
+ * see swow_watchdog_t.syscall_block */
+static void swow_watchdog_arm_syscall_block(swow_watchdog_t *s_watchdog, uint64_t start)
+{
+    uint64_t expected = cat_atomic_uint64_load(&s_watchdog->syscall_block);
+
+    while ((expected >> 1) != start) {
+        if (cat_atomic_uint64_compare_exchange_strong(&s_watchdog->syscall_block, &expected, (start << 1) | 1)) {
+            break;
+        }
+    }
+}
+
+/* On the watched thread: clear pending and return the state it was cleared
+ * from; the watchdog thread may arm a newer block in between, so retry */
+static uint64_t swow_watchdog_take_syscall_block(swow_watchdog_t *s_watchdog, uint64_t expected)
+{
+    while (!cat_atomic_uint64_compare_exchange_strong(&s_watchdog->syscall_block, &expected, expected & ~(uint64_t) 1)) {
+        /* expected was updated with the current state */
+    }
+    return expected;
+}
+
 SWOW_API void swow_watchdog_alert_standard(cat_watchdog_t *watchdog)
 {
     swow_watchdog_t *s_watchdog = swow_watchdog_get_from_handle(watchdog);
@@ -354,9 +377,7 @@ SWOW_API void swow_watchdog_alert_standard(cat_watchdog_t *watchdog)
             /* Set flag to report the event when syscall returns and VM resumes;
              * keep the start of the block, the watchdog forgets it once the
              * coroutine switches again */
-            if (!cat_atomic_bool_exchange(&s_watchdog->syscall_blocked, cat_true)) {
-                cat_atomic_uint64_store(&s_watchdog->syscall_block_start, cat_atomic_uint64_load(&watchdog->block_start));
-            }
+            swow_watchdog_arm_syscall_block(s_watchdog, cat_atomic_uint64_load(&watchdog->block_start));
         }
     }
 }
@@ -553,14 +574,15 @@ static void swow_watchdog_interrupt_function(zend_execute_data *execute_data)
         cat_watchdog_t *watchdog = &s_watchdog->watchdog;
 
         /* Check if syscall blocking was detected and VM just resumed */
-        if (cat_atomic_bool_load(&s_watchdog->syscall_blocked)) {
+        uint64_t syscall_block = cat_atomic_uint64_load(&s_watchdog->syscall_block);
+        if (syscall_block & 1) {
             /* Syscall blocking detected, check if execution context is safe for alerter callback */
             if (swow_watchdog_is_backtrace_safe()) {
                 /* Execution context is now safe, clear flag and report */
                 zval z_event;
-                cat_atomic_bool_store(&s_watchdog->syscall_blocked, cat_false);
+                syscall_block = swow_watchdog_take_syscall_block(s_watchdog, syscall_block);
                 swow_watchdog_build_event(s_watchdog, &z_event, SWOW_WATCHDOG_BLOCKING_TYPE_SYSCALL, cat_true,
-                    cat_atomic_uint64_load(&s_watchdog->syscall_block_start));
+                    syscall_block >> 1);
                 swow_watchdog_call_alerter(s_watchdog, SWOW_WATCHDOG_BLOCKING_TYPE_SYSCALL, &z_event);
                 swow_watchdog_apply_backoff(s_watchdog, &z_event);
                 zval_ptr_dtor(&z_event);
@@ -681,8 +703,7 @@ SWOW_API cat_bool_t swow_watchdog_run(cat_timeout_t quantum, cat_timeout_t thres
     s_watchdog->vm_interrupt_ptr = &EG(vm_interrupt);
     cat_atomic_uint32_store(&s_watchdog->location_seq, 0);
     s_watchdog->location[0] = '\0';
-    cat_atomic_bool_init(&s_watchdog->syscall_blocked, cat_false);
-    cat_atomic_uint64_init(&s_watchdog->syscall_block_start, 0);
+    cat_atomic_uint64_init(&s_watchdog->syscall_block, 0);
     s_watchdog->backoff_base = (cat_timeout_t) backoff_base;
     s_watchdog->backoff_max = (cat_timeout_t) backoff_max;
     s_watchdog->backoff_with_alerter = backoff_with_alerter;

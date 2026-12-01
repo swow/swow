@@ -73,11 +73,20 @@ typedef struct swow_watchdog_s {
      * thread is not safe, so the location is captured where it is stable. */
     cat_atomic_uint32_t location_seq;
     char location[512];
-    /* Flag indicating syscall blocking was detected, will be checked when VM resumes */
-    cat_atomic_bool_t syscall_blocked;
-    /* uv_hrtime() of the start of that syscall block, kept for the deferred
-     * event because the watchdog clears its own record once switches resume */
-    cat_atomic_uint64_t syscall_block_start;
+    /* The syscall block to report when VM resumes: (start << 1) | pending,
+     * where start is uv_hrtime() of the start of the block, kept for the
+     * deferred event because the watchdog clears its own record once switches
+     * resume. Only the watchdog thread sets pending, and only once per block;
+     * only the watched thread clears it.
+     * | value          | meaning                                    |
+     * | 0              | no syscall block seen yet                  |
+     * | start << 1 | 1 | block detected, event not delivered yet   |
+     * | start << 1     | event of that block delivered, do not arm  |
+     * e.g. the watched thread delivers the event right after the call returns
+     * while the watchdog thread is still inside an alert of the same block:
+     * that alert sees the same start and leaves the state alone, so the block
+     * is reported once instead of again at a later interrupt. */
+    cat_atomic_uint64_t syscall_block;
     /* backoff after an alert: min(backoff_max, backoff_base * 2^(count - 1)) ms,
      * where count is the alert count of the episode; base 0 means the next
      * round of the event loop */
