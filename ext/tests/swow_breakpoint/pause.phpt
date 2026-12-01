@@ -33,16 +33,25 @@ Assert::true(Breakpoints::isPaused($worker));
 Assert::false(Breakpoints::isPausePending($worker));
 Assert::same($hits[0]['reason'], 'pause');
 Assert::same($hits[0]['coroutineId'], $worker->getId());
-// the request arrived while usleep() waited: the pause happens right after the
-// internal call returns, and level 0 is still the PHP frame that the hit reports
-Assert::same($hits[0]['line'], $sleepLine);
-Assert::same($worker->getTrace()[0]['function'], $hits[0]['function']);
-Assert::same($worker->getExecutedFunctionName(), $hits[0]['function']);
-Assert::same($worker->getExecutedLineno(), $sleepLine);
+// the request arrived while usleep() waited; wherever the pause happens,
+// level 0 is the PHP frame that the hit reports
+$function = $hits[0]['function'];
+Assert::same($worker->getTrace()[0]['function'], $function);
+Assert::same($worker->getExecutedFunctionName(), $function);
+Assert::same($worker->getExecutedLineno(), $hits[0]['line']);
+if (PHP_VERSION_ID >= 80400) {
+    // PHP 8.4 checks interrupts right after an internal call, with its frame
+    // still on the stack (php-src 6435bb5a, GH-14627): the pause is at the
+    // usleep() line. Older versions stop at the next check, the loop jump.
+    Assert::same($hits[0]['line'], $sleepLine);
+}
 // stepping from there continues in the same frame
 Assert::true(Breakpoints::step($worker, 'over'));
-Assert::same($worker->getExecutedLineno(), $sleepLine + 1);
 Assert::true(Breakpoints::isPaused($worker));
+Assert::same($worker->getExecutedFunctionName(), $function);
+if (PHP_VERSION_ID >= 80400) {
+    Assert::same($worker->getExecutedLineno(), $sleepLine + 1);
+}
 $frozen = $ticks;
 usleep(10000);
 Assert::same($ticks, $frozen);
