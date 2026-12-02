@@ -1858,12 +1858,24 @@ SWOW_API const php_stream_ops swow_stream_stdio_ops_proxy = {
  * The poll handle of libuv sets O_NONBLOCK, which is shared by every descriptor
  * of the same open file, so the mode before the first wait is kept here and
  * restored after the last one; swow_stream_fd_is_blocking() reports that mode
- * while the descriptor is waited for. */
+ * while the descriptor is waited for.
+ *
+ * stream_select() and Io\Poll watch descriptors without reading or writing them. They
+ * register as pollers, which keeps the mode without making the descriptor look busy:
+ *
+ * | Registration                    | Keeps the mode | Refuses another reader |
+ * | swow_stream_fd_wait_begin(read) | yes            | yes                    |
+ * | swow_stream_fd_wait_begin(write)| yes            | no                     |
+ * | swow_stream_fd_poll_begin()     | yes            | no                     |
+ *
+ * Without it a pipe that was polled once stayed in non-blocking mode, so the next fread()
+ * returned an empty string and the next fwrite() wrote only what the pipe buffer took. */
 
 typedef struct swow_stream_waiting_fd_s {
     int flags;
     uint32_t readers;
     uint32_t writers;
+    uint32_t pollers;
 } swow_stream_waiting_fd_t;
 
 SWOW_API void swow_stream_fd_update_busy_error(void)
@@ -1898,7 +1910,7 @@ SWOW_API bool swow_stream_fd_is_blocking(php_socket_t fd)
 #endif
 }
 
-SWOW_API void swow_stream_fd_wait_begin(php_socket_t fd, bool reading)
+static swow_stream_waiting_fd_t *swow_stream_waiting_fd_acquire(php_socket_t fd)
 {
     swow_stream_waiting_fd_t *waiting = swow_stream_waiting_fd_find(fd);
 
@@ -1911,8 +1923,32 @@ SWOW_API void swow_stream_fd_wait_begin(php_socket_t fd, bool reading)
 #endif
         waiting->readers = 0;
         waiting->writers = 0;
+        waiting->pollers = 0;
         zend_hash_index_add_new_ptr(&SWOW_STREAM_G(waiting_fds), (zend_ulong) fd, waiting);
     }
+
+    return waiting;
+}
+
+static void swow_stream_waiting_fd_release(php_socket_t fd, swow_stream_waiting_fd_t *waiting)
+{
+    if (waiting->readers == 0 && waiting->writers == 0 && waiting->pollers == 0) {
+#ifndef PHP_WIN32
+        if (waiting->flags != -1 && !(waiting->flags & O_NONBLOCK)) {
+            int current = fcntl(fd, F_GETFL);
+            if (current != -1 && (current & O_NONBLOCK)) {
+                (void) fcntl(fd, F_SETFL, current & ~O_NONBLOCK);
+            }
+        }
+#endif
+        zend_hash_index_del(&SWOW_STREAM_G(waiting_fds), (zend_ulong) fd);
+    }
+}
+
+SWOW_API void swow_stream_fd_wait_begin(php_socket_t fd, bool reading)
+{
+    swow_stream_waiting_fd_t *waiting = swow_stream_waiting_fd_acquire(fd);
+
     if (reading) {
         waiting->readers++;
     } else {
@@ -1930,17 +1966,21 @@ SWOW_API void swow_stream_fd_wait_end(php_socket_t fd, bool reading)
     } else {
         waiting->writers--;
     }
-    if (waiting->readers == 0 && waiting->writers == 0) {
-#ifndef PHP_WIN32
-        if (waiting->flags != -1 && !(waiting->flags & O_NONBLOCK)) {
-            int current = fcntl(fd, F_GETFL);
-            if (current != -1 && (current & O_NONBLOCK)) {
-                (void) fcntl(fd, F_SETFL, current & ~O_NONBLOCK);
-            }
-        }
-#endif
-        zend_hash_index_del(&SWOW_STREAM_G(waiting_fds), (zend_ulong) fd);
-    }
+    swow_stream_waiting_fd_release(fd, waiting);
+}
+
+SWOW_API void swow_stream_fd_poll_begin(php_socket_t fd)
+{
+    swow_stream_waiting_fd_acquire(fd)->pollers++;
+}
+
+SWOW_API void swow_stream_fd_poll_end(php_socket_t fd)
+{
+    swow_stream_waiting_fd_t *waiting = swow_stream_waiting_fd_find(fd);
+
+    ZEND_ASSERT(waiting != NULL);
+    waiting->pollers--;
+    swow_stream_waiting_fd_release(fd, waiting);
 }
 
 SWOW_API int swow_stream_wait_fd_ex(php_socket_t fd, int events, cat_timeout_t timeout, bool exclusive_reader)
@@ -2773,7 +2813,26 @@ PHP_FUNCTION(swow_stream_select)
         }
     }
 
+#ifndef PHP_WIN32
+    /* libuv turns O_NONBLOCK on while it polls; the registry restores the mode (it has
+     * nothing to restore on Windows). select() rewrites the sets, so keep what was asked. */
+    fd_set polled;
+    FD_ZERO(&polled);
+    for (php_socket_t fd = 0; fd <= max_fd; fd++) {
+        if (FD_ISSET(fd, &rfds) || FD_ISSET(fd, &wfds) || FD_ISSET(fd, &efds)) {
+            FD_SET(fd, &polled);
+            swow_stream_fd_poll_begin(fd);
+        }
+    }
+#endif
     retval = cat_select(max_fd + 1, &rfds, &wfds, &efds, tv_p);
+#ifndef PHP_WIN32
+    for (php_socket_t fd = 0; fd <= max_fd; fd++) {
+        if (FD_ISSET(fd, &polled)) {
+            swow_stream_fd_poll_end(fd);
+        }
+    }
+#endif
 
     if (retval == -1) {
         /* the warning names the system error, and a signal reports EINTR the way
@@ -3017,7 +3076,14 @@ PHP_FUNCTION(swow_stream_select_unlimited)
     }
     ZEND_ASSERT(context.nfds == zend_hash_num_elements(pollfd_map));
 
+    /* the same descriptor may be listed in several arrays, the registry counts each entry */
+    for (cat_nfds_t i = 0; i < context.nfds; i++) {
+        swow_stream_fd_poll_begin(context.fds[i].fd);
+    }
     retval = cat_poll(context.fds, context.nfds, cat_time_tv2to(tv_p));
+    for (cat_nfds_t i = 0; i < context.nfds; i++) {
+        swow_stream_fd_poll_end(context.fds[i].fd);
+    }
 
     if (retval == -1) {
         /* the warning names the system error, and a signal reports EINTR the way

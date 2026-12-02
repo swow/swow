@@ -26,6 +26,7 @@
  */
 
 #include "swow_iopoll.h"
+#include "swow_stream.h"
 
 #include "Zend/zend_enum.h"
 #include "Zend/zend_interfaces.h"
@@ -947,7 +948,14 @@ static PHP_METHOD(Io_Poll_Context, wait)
         }
 
         if (nfds > 0) {
+            /* libuv turns O_NONBLOCK on while it polls; the registry restores the mode */
+            for (cat_nfds_t i = 0; i < nfds; i++) {
+                swow_stream_fd_poll_begin((php_socket_t) fds[i].fd);
+            }
             ret = cat_poll(fds, nfds, wait_ms);
+            for (cat_nfds_t i = 0; i < nfds; i++) {
+                swow_stream_fd_poll_end((php_socket_t) fds[i].fd);
+            }
         } else {
             /* nothing is watched, so only the timeout applies */
             cat_ret_t delay_ret = cat_time_delay_ex(wait_ms, CAT_TIME_FLAG_INTERRUPTIBLE);

@@ -98,6 +98,10 @@ SWOW_API int swow_stream_wait_fd_ex(php_socket_t fd, int events, cat_timeout_t t
  * libuv turns off while it polls, is restored once the last wait on fd ends */
 SWOW_API void swow_stream_fd_wait_begin(php_socket_t fd, bool reading);
 SWOW_API void swow_stream_fd_wait_end(php_socket_t fd, bool reading);
+/* For a wait that only watches the descriptor (stream_select(), Io\Poll): keeps its
+ * blocking mode like the pair above, without counting as a reader or a writer. */
+SWOW_API void swow_stream_fd_poll_begin(php_socket_t fd);
+SWOW_API void swow_stream_fd_poll_end(php_socket_t fd);
 /* The size that a send() on fd queues for sure after POLLOUT, 0 when the whole write does */
 SWOW_API size_t swow_stream_fd_send_limit(php_socket_t fd);
 /* Whether another coroutine waits to read fd: a read now must be refused */

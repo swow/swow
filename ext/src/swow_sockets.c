@@ -732,11 +732,11 @@ static PHP_FUNCTION(swow_socket_select)
     if (ok && nfds > 0) {
         /* libuv turns O_NONBLOCK on while it polls; the registry restores the blocking mode */
         for (i = 0; i < nfds; i++) {
-            swow_stream_fd_wait_begin(fds[i].fd, !(fds[i].events & POLLOUT));
+            swow_stream_fd_poll_begin(fds[i].fd);
         }
         (void) cat_poll(fds, nfds, timeout);
         for (i = 0; i < nfds; i++) {
-            swow_stream_fd_wait_end(fds[i].fd, !(fds[i].events & POLLOUT));
+            swow_stream_fd_poll_end(fds[i].fd);
         }
         /* Whatever the wait found, the native select() with a zero timeout gives the result
          * and fills the arrays; it reports errors too. */
