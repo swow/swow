@@ -1574,6 +1574,14 @@ static int swow_stdiop_fs_close(php_stream *stream, int close_handle)
 #endif
 
     if (close_handle) {
+#ifndef PHP_WIN32
+        /* another coroutine may still wait for this descriptor */
+        if (data->file) {
+            swow_stream_fd_closing(fileno(data->file));
+        } else if (data->fd != -1) {
+            swow_stream_fd_closing(data->fd);
+        }
+#endif
         if (data->file) {
             if (data->is_process_pipe) {
                 ret = swow_fs_pclose(data->file);

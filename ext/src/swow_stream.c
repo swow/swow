@@ -1926,6 +1926,13 @@ static swow_stream_waiting_fd_t *swow_stream_waiting_fd_acquire(php_socket_t fd)
         waiting->pollers = 0;
         zend_hash_index_add_new_ptr(&SWOW_STREAM_G(waiting_fds), (zend_ulong) fd, waiting);
     }
+#ifndef PHP_WIN32
+    else if (waiting->flags == -1) {
+        /* the descriptor was closed while it was waited for (see swow_stream_fd_closing())
+         * and the number now belongs to another file, whose mode is the one to keep */
+        waiting->flags = fcntl(fd, F_GETFL);
+    }
+#endif
 
     return waiting;
 }
@@ -1967,6 +1974,18 @@ SWOW_API void swow_stream_fd_wait_end(php_socket_t fd, bool reading)
         waiting->writers--;
     }
     swow_stream_waiting_fd_release(fd, waiting);
+}
+
+/* A stream closes a descriptor that a coroutine may still wait for. The system gives the
+ * number to the next file that is opened, and the mode kept for the closed file must not
+ * be applied to that one when the stale wait ends. */
+SWOW_API void swow_stream_fd_closing(php_socket_t fd)
+{
+    swow_stream_waiting_fd_t *waiting = swow_stream_waiting_fd_find(fd);
+
+    if (waiting != NULL) {
+        waiting->flags = -1;
+    }
 }
 
 SWOW_API void swow_stream_fd_poll_begin(php_socket_t fd)
