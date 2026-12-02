@@ -40,6 +40,10 @@ zend_result swow_signal_runtime_shutdown(SHUTDOWN_FUNC_ARGS);
 
 /* Called by the fork hook in the child, after the event loop was forked */
 void swow_signal_interrupt_after_fork_child(void);
+#ifndef PHP_WIN32
+/* called when a wait for a child on the event loop has returned */
+void swow_signal_sigchld_after_event_loop_wait(void);
+#endif
 
 #ifdef __cplusplus
 }

@@ -39,6 +39,28 @@ static uv_mutex_t swow_signal_lock;
 static struct sigaction swow_signal_handlers[NSIG];
 static bool swow_signal_wrapped[NSIG];
 
+/* SIGCHLD has a second owner: while a coroutine waits for a child in libcat, libuv holds the
+ * disposition to wake that wait, and pcntl_signal(SIGCHLD, ...) of another coroutine replaces
+ * it. The action of libuv is kept here so that both keep working:
+ *
+ * | pcntl_signal(SIGCHLD, ...) during a wait | what keeps the wait alive                   |
+ * | a handler                                | the wrapper also calls the handler of libuv |
+ * | SIG_DFL                                  | the action of libuv is installed again      |
+ * | SIG_IGN                                  | nothing: the kernel reaps the children and  |
+ * |                                          | sends no signal, as it does natively        |
+ *
+ * libuv resets the disposition to SIG_DFL when its last wait ends, which would drop the
+ * handler of pcntl; swow_signal_sigchld_after_event_loop_wait() puts the wrapper back. */
+static struct sigaction swow_signal_sigchld_event_loop_action;
+/* read inside the signal handler */
+static void (*volatile swow_signal_sigchld_event_loop_handler)(int) = NULL;
+
+/* libuv installs its handler without SA_SIGINFO, PHP (pcntl and zend signals) with it */
+static bool swow_signal_action_is_of_event_loop(const struct sigaction *action)
+{
+    return !(action->sa_flags & SA_SIGINFO) && action->sa_handler != SIG_DFL && action->sa_handler != SIG_IGN;
+}
+
 static zif_handler original_pcntl_signal = (zif_handler) -1;
 
 static void swow_signal_interrupt_write(int signo)
@@ -71,10 +93,16 @@ static void swow_signal_interrupt_handler(int signo, siginfo_t *info, void *cont
         if (handler->sa_sigaction != NULL) {
             handler->sa_sigaction(signo, info, context);
         }
-        return;
-    }
-    if (handler->sa_handler != SIG_DFL && handler->sa_handler != SIG_IGN) {
+    } else if (handler->sa_handler != SIG_DFL && handler->sa_handler != SIG_IGN) {
         handler->sa_handler(signo);
+    }
+    if (signo == SIGCHLD) {
+        /* the handler of libuv only writes to its pipe, and finds no watcher once the
+         * waits have ended */
+        void (*event_loop_handler)(int) = swow_signal_sigchld_event_loop_handler;
+        if (event_loop_handler != NULL) {
+            event_loop_handler(signo);
+        }
     }
 }
 
@@ -171,9 +199,36 @@ static void swow_signal_unwrap(int signo)
     sigaction(signo, &swow_signal_handlers[signo], NULL);
 }
 
+/* Put the wrapper of SIGCHLD back after libuv reset the disposition at the end of its last
+ * wait, and forget the action of libuv, which is no longer in use. */
+void swow_signal_sigchld_after_event_loop_wait(void)
+{
+    struct sigaction current;
+    struct sigaction wrapper;
+
+    uv_mutex_lock(&swow_signal_lock);
+    if (sigaction(SIGCHLD, NULL, &current) == 0 && current.sa_handler == SIG_DFL && !(current.sa_flags & SA_SIGINFO)) {
+        swow_signal_sigchld_event_loop_handler = NULL;
+        if (swow_signal_wrapped[SIGCHLD]) {
+            wrapper = swow_signal_handlers[SIGCHLD];
+            wrapper.sa_flags |= SA_SIGINFO;
+            wrapper.sa_sigaction = swow_signal_interrupt_handler;
+            (void) sigaction(SIGCHLD, &wrapper, NULL);
+        }
+    }
+    uv_mutex_unlock(&swow_signal_lock);
+}
+
 static PHP_FUNCTION(swow_pcntl_signal)
 {
     zend_long signo;
+    struct sigaction previous;
+    bool has_previous = false;
+
+    /* SIGCHLD may belong to libuv right now, see swow_signal_sigchld_event_loop_action */
+    if (ZEND_NUM_ARGS() >= 2 && zval_get_long(ZEND_CALL_ARG(execute_data, 1)) == SIGCHLD) {
+        has_previous = sigaction(SIGCHLD, NULL, &previous) == 0;
+    }
 
     /* The original call installs the core handler; the wrapper is chained in
      * front of it afterwards. The arguments stay untouched */
@@ -193,10 +248,25 @@ static PHP_FUNCTION(swow_pcntl_signal)
         return;
     }
 
+    if (has_previous && swow_signal_action_is_of_event_loop(&previous)) {
+        uv_mutex_lock(&swow_signal_lock);
+        swow_signal_sigchld_event_loop_action = previous;
+        swow_signal_sigchld_event_loop_handler = previous.sa_handler;
+        uv_mutex_unlock(&swow_signal_lock);
+    }
+
     if (Z_TYPE_P(ZEND_CALL_ARG(execute_data, 2)) == IS_LONG) {
         /* pcntl just installed SIG_DFL or SIG_IGN, and that disposition has to
          * stay: only stop writing the notification byte */
         swow_signal_wrapped[signo] = false;
+        if (signo == SIGCHLD && swow_signal_sigchld_event_loop_handler != NULL) {
+            if (Z_LVAL_P(ZEND_CALL_ARG(execute_data, 2)) == (zend_long) SIG_DFL) {
+                /* the default action and the handler of libuv both leave the children to
+                 * the waits, so the waits of libuv can have the signal back */
+                (void) sigaction(SIGCHLD, &swow_signal_sigchld_event_loop_action, NULL);
+            }
+            swow_signal_sigchld_event_loop_handler = NULL;
+        }
     } else {
         swow_signal_wrap(signo);
     }

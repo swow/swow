@@ -17,6 +17,7 @@
  */
 
 #include "swow_process.h"
+#include "swow_signal.h"
 
 #include "cat_signal.h"
 
@@ -1105,9 +1106,9 @@ static const zend_function_entry swow_process_functions[] = {
  * restored by pcntl_signal(SIGCHLD, SIG_DFL) is shareable again.
  * pcntl_waitid() (PHP 8.4+) still blocks: libcat has no waitid() yet.
  *
- * Known limit: the choice is made when the call starts. A pcntl_signal(SIGCHLD, ...) of
- * another coroutine while a call waits in libcat replaces the handler of libuv, and that
- * wait is no longer woken by the exit of its child. Install the handler before waiting. */
+ * The choice is made when the call starts. A pcntl_signal(SIGCHLD, ...) of another coroutine
+ * while a call waits in libcat is handled in swow_signal.c, which keeps both the handler and
+ * the wait working (see swow_signal_sigchld_event_loop_action). */
 
 static zif_handler swow_original_pcntl_wait = NULL;
 static zif_handler swow_original_pcntl_waitpid = NULL;
@@ -1185,6 +1186,8 @@ static void swow_pcntl_wait_common(INTERNAL_FUNCTION_PARAMETERS, zend_long pid, 
     }
 
     child_id = cat_os_wait4((cat_pid_t) pid, &status, (int) options, z_rusage != NULL ? &rusage : NULL);
+    /* a pcntl_signal(SIGCHLD, ...) of another coroutine may have come in meanwhile */
+    swow_signal_sigchld_after_event_loop_wait();
     if (child_id < 0) {
         cat_errno_t error = cat_get_last_error_code();
         if (error == CAT_ECHILD || error == CAT_EINVAL) {
