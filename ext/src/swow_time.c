@@ -43,10 +43,22 @@ static PHP_FUNCTION(swow_sleep)
         RETURN_THROWS();
     }
 
-    /* an interrupt ends the sleep early and reports the seconds left, as the
-     * native sleep() does */
-    RETURN_LONG((zend_long) (cat_time_msleep_ex((uint64_t) seconds * 1000,
-        CAT_TIME_FLAG_INTERRUPTIBLE) / 1000));
+    /* An interrupt ends the sleep early and reports the seconds left, as the native sleep()
+     * does. The C libraries round the rest of nanosleep() differently, and PHP returns what
+     * its C library returns:
+     *
+     * | C library            | 0.9 s left | 0.4 s left |
+     * | glibc (nearest)      | 1          | 0          |
+     * | macOS and BSD (up)   | 1          | 1          |
+     * | others, musl (down)  | 0          | 0          |
+     */
+    cat_msec_t left = cat_time_msleep_ex((uint64_t) seconds * 1000, CAT_TIME_FLAG_INTERRUPTIBLE);
+#if defined(__GLIBC__)
+    left += 500;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+    left += 999;
+#endif
+    RETURN_LONG((zend_long) (left / 1000));
 }
 /* }}} */
 
