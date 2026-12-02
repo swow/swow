@@ -2004,7 +2004,13 @@ SWOW_API int swow_stream_wait_fd_ex(php_socket_t fd, int events, cat_timeout_t t
     deadline = timeout >= 0 ? cat_time_msec() + (cat_msec_t) timeout : 0;
     for (;;) {
         cat_pollfd_events_t revents;
-        cat_ret_t ret = cat_poll_one(fd, (cat_pollfd_events_t) events, &revents, timeout);
+        /* The callers stand for blocking calls on one descriptor (read, write, recv, send,
+         * accept, connect). pcntl_signal() installs its handlers with SA_RESTART by default,
+         * so the kernel resumes such a call after a handled signal and PHP never sees EINTR;
+         * the wait goes on in the same way. Only select() and poll() are never restarted,
+         * and their hooks call cat_poll() themselves. */
+        cat_ret_t ret = cat_poll_one_ex(fd, (cat_pollfd_events_t) events, &revents, timeout,
+            CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
         if (ret == CAT_RET_NONE) {
             result = 0;
             break;

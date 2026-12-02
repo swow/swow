@@ -696,6 +696,7 @@ static PHP_FUNCTION(swow_socket_select)
     zval *seconds, *microseconds = NULL;
     zval saved_seconds, saved_microseconds;
     bool ok;
+    int ready;
 
     /* argument errors are left to the native function */
     if (ZEND_NUM_ARGS() < 4) {
@@ -734,9 +735,18 @@ static PHP_FUNCTION(swow_socket_select)
         for (i = 0; i < nfds; i++) {
             swow_stream_fd_poll_begin(fds[i].fd);
         }
-        (void) cat_poll(fds, nfds, timeout);
+        ready = cat_poll(fds, nfds, timeout);
         for (i = 0; i < nfds; i++) {
             swow_stream_fd_poll_end(fds[i].fd);
+        }
+        if (ready < 0 && cat_get_last_error_code() == CAT_EINTR) {
+            /* A handled signal ends select() even with SA_RESTART. The native function then
+             * leaves the arrays as they are, warns and returns false; a select() with a zero
+             * timeout would report a timeout instead. */
+            efree(fds);
+            swow_sockets_globals()->last_error = EINTR;
+            php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s", EINTR, strerror(EINTR));
+            RETURN_FALSE;
         }
         /* Whatever the wait found, the native select() with a zero timeout gives the result
          * and fills the arrays; it reports errors too. */

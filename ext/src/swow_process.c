@@ -1103,7 +1103,11 @@ static const zend_function_entry swow_process_functions[] = {
  * which makes the kernel reap children by itself. PHP (pcntl and zend signals) installs its
  * handlers with SA_SIGINFO while libuv does not, which tells them apart; the default action
  * restored by pcntl_signal(SIGCHLD, SIG_DFL) is shareable again.
- * pcntl_waitid() (PHP 8.4+) still blocks: libcat has no waitid() yet. */
+ * pcntl_waitid() (PHP 8.4+) still blocks: libcat has no waitid() yet.
+ *
+ * Known limit: the choice is made when the call starts. A pcntl_signal(SIGCHLD, ...) of
+ * another coroutine while a call waits in libcat replaces the handler of libuv, and that
+ * wait is no longer woken by the exit of its child. Install the handler before waiting. */
 
 static zif_handler swow_original_pcntl_wait = NULL;
 static zif_handler swow_original_pcntl_waitpid = NULL;
