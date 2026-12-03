@@ -176,6 +176,35 @@ final class ThreadManagerTest extends TestCase
         $this->assertLessThan(2.0, microtime(true) - $started);
     }
 
+    /**
+     * stop() right after the start, while Thread::runCode() still waits for the
+     * worker to come up: the worker must not outlive stop(), otherwise the
+     * process waits for it at exit for ever.
+     */
+    public function testStopWhileWorkerStarts(): void
+    {
+        $file = $this->makeTempFile();
+        $code = 'for ($i = 0; ; $i++) { file_put_contents(' . var_export($file, true) . ', (string) $i); usleep(10000); }';
+
+        $manager = new ThreadManager(1);
+        /* a missed worker would only be killed after this long */
+        $manager->setMaxWaitTime(30);
+        $this->runManager(static function () use ($manager, $code): void {
+            $manager->startInline($code);
+        });
+
+        try {
+            $manager->stop();
+            clearstatcache(true, $file);
+            $beat = @file_get_contents($file);
+            usleep(200000);
+            clearstatcache(true, $file);
+            $this->assertSame($beat, @file_get_contents($file), 'The worker still runs after stop()');
+        } finally {
+            @unlink($file);
+        }
+    }
+
     public function testReload(): void
     {
         $file = $this->makeTempFile();

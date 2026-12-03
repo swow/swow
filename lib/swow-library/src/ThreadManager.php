@@ -16,6 +16,7 @@ namespace Swow;
 
 use Closure;
 use ReflectionClass;
+use Swow\Sync\WaitGroup;
 use Throwable;
 
 use function dirname;
@@ -86,6 +87,17 @@ final class ThreadManager implements ThreadManagerInterface
     private ?Coroutine $reloadCoroutine = null;
 
     /**
+     * Workers whose Thread::runCode() has not returned yet.
+     *
+     * runCode() suspends the calling coroutine until the new thread has started,
+     * and the thread is only known to the manager after that. A stop() in the
+     * meantime would miss it, and the thread would run on: at the latest the
+     * process hangs when it waits for its threads at exit. stop() waits for these
+     * workers first and then kills every worker.
+     */
+    private WaitGroup $creating;
+
+    /**
      * @param int $workerCount Number of workers. 0 selects the CPU count.
      */
     public function __construct(int $workerCount = 0)
@@ -94,6 +106,7 @@ final class ThreadManager implements ThreadManagerInterface
             $workerCount = \Swow\nproc();
         }
         $this->workerCount = $workerCount;
+        $this->creating = new WaitGroup();
     }
 
     public function getWorkerCount(): int
@@ -150,6 +163,8 @@ final class ThreadManager implements ThreadManagerInterface
     public function stop(): void
     {
         $this->running = false;
+        /* the workers that are starting right now become known, see $creating */
+        $this->creating->wait();
 
         foreach ($this->workers as $thread) {
             if ($thread->isRunning()) {
@@ -207,6 +222,9 @@ final class ThreadManager implements ThreadManagerInterface
             }
 
             $newThread = $this->createWorker($id);
+            if ($newThread === null) {
+                break;
+            }
             $this->watchWorker($id, $newThread);
 
             try {
@@ -243,23 +261,38 @@ final class ThreadManager implements ThreadManagerInterface
         $this->contextFile = __DIR__ . '/ThreadWorkerContext.php';
 
         for ($i = 0; $i < $this->workerCount; $i++) {
-            $this->workers[$i] = $this->createWorker($i);
-            $this->watchWorker($i, $this->workers[$i]);
+            $thread = $this->createWorker($i);
+            if ($thread === null) {
+                break;
+            }
+            $this->watchWorker($i, $thread);
         }
 
         $this->handleSignals();
     }
 
-    private function createWorker(int $id): Thread
+    /**
+     * Start a worker, or return null once the manager has been stopped: the
+     * worker would have nobody left to stop it.
+     */
+    private function createWorker(int $id): ?Thread
     {
-        $thread = match ($this->mode) {
-            'closure' => $this->createClosureWorker($id),
-            'inline' => $this->createInlineWorker($id),
-            default => throw new ThreadManagerException('ThreadManager has not been started'),
-        };
-
-        $this->workers[$id] = $thread;
-        $this->restartCounts[$id] ??= 0;
+        if (!$this->running) {
+            return null;
+        }
+        $this->creating->add();
+        try {
+            $thread = match ($this->mode) {
+                'closure' => $this->createClosureWorker($id),
+                'inline' => $this->createInlineWorker($id),
+                default => throw new ThreadManagerException('ThreadManager has not been started'),
+            };
+            /* recorded before done(), which may switch to the waiting stop() */
+            $this->workers[$id] = $thread;
+            $this->restartCounts[$id] ??= 0;
+        } finally {
+            $this->creating->done();
+        }
 
         return $thread;
     }
@@ -349,7 +382,9 @@ final class ThreadManager implements ThreadManagerInterface
             if (($this->restartCounts[$id] ?? 0) < $this->maxRestartCount) {
                 $this->restartCounts[$id]++;
                 $newThread = $this->createWorker($id);
-                $this->watchWorker($id, $newThread);
+                if ($newThread !== null) {
+                    $this->watchWorker($id, $newThread);
+                }
                 return;
             }
 
