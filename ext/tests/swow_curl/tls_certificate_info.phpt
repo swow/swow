@@ -31,8 +31,10 @@ try {
         CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_CERTINFO => true,
     ]));
-    Assert::same(curl_exec($handle), 'Done');
-    Assert::same(curl_errno($handle), CURLE_OK);
+    $body = curl_exec($handle);
+    // A failed transfer reports why, not only that curl_exec() returned false.
+    Assert::same([curl_errno($handle), curl_error($handle)], [CURLE_OK, '']);
+    Assert::same($body, 'Done');
     Assert::same(curl_getinfo($handle, CURLINFO_SSL_VERIFYRESULT), 0);
     $certificates = curl_getinfo($handle, CURLINFO_CERTINFO);
     Assert::isArray($certificates);
