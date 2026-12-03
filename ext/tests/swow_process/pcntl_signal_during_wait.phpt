@@ -39,6 +39,15 @@ function pause(int $milliseconds): void
     }
 }
 
+/** Wait until the condition holds; a loaded machine may run the children late */
+function wait_until(callable $condition): void
+{
+    $deadline = microtime(true) + 10;
+    while (!$condition() && microtime(true) < $deadline) {
+        usleep(5_000);
+    }
+}
+
 function child(int $milliseconds, int $code): int
 {
     $pid = pcntl_fork();
@@ -61,13 +70,17 @@ $codes = [];
 wait_in_coroutine(child(300, 7), $codes);
 pause(100);
 Assert::true(pcntl_signal(SIGCHLD, $handler));
-pause(500);
+wait_until(static function () use (&$codes, &$handled): bool {
+    return $codes !== [] && $handled === 1;
+});
 Assert::same($codes, [7]);
 Assert::same($handled, 1);
 
 /* the handler outlives the wait that libuv had the signal for */
 $pid = child(50, 8);
-pause(300);
+wait_until(static function () use (&$handled): bool {
+    return $handled === 2;
+});
 Assert::same($handled, 2);
 Assert::same(pcntl_waitpid($pid, $status), $pid);
 Assert::same(pcntl_wexitstatus($status), 8);
@@ -79,7 +92,9 @@ $codes = [];
 wait_in_coroutine(child(300, 9), $codes);
 pause(100);
 Assert::true(pcntl_signal(SIGCHLD, SIG_DFL));
-pause(500);
+wait_until(static function () use (&$codes): bool {
+    return $codes !== [];
+});
 Assert::same($codes, [9]);
 Assert::same($handled, 0);
 
@@ -89,7 +104,9 @@ pause(100);
 Assert::true(pcntl_signal(SIGCHLD, $handler));
 pause(100);
 Assert::true(pcntl_signal(SIGCHLD, SIG_DFL));
-pause(500);
+wait_until(static function () use (&$codes): bool {
+    return $codes !== [];
+});
 Assert::same($codes, [10]);
 Assert::same($handled, 0);
 
@@ -99,7 +116,9 @@ wait_in_coroutine(child(300, 11), $codes);
 wait_in_coroutine(child(500, 12), $codes);
 pause(100);
 Assert::true(pcntl_signal(SIGCHLD, $handler));
-pause(700);
+wait_until(static function () use (&$codes, &$handled): bool {
+    return count($codes) === 2 && $handled === 2;
+});
 Assert::same($codes, [11, 12]);
 Assert::same($handled, 2);
 

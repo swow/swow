@@ -219,6 +219,39 @@ void swow_signal_sigchld_after_event_loop_wait(void)
     uv_mutex_unlock(&swow_signal_lock);
 }
 
+/* Between the original pcntl_signal() and the fix-up after it, SIGCHLD has the
+ * disposition that pcntl installed, without the handler of libuv. A child that
+ * exits right then is never reported to the waits, which then hang:
+ *
+ * | pcntl_signal(SIGCHLD, ...) | a SIGCHLD inside the window goes to |
+ * | a handler                  | the handler of pcntl only           |
+ * | SIG_DFL                    | nobody, the kernel discards it      |
+ *
+ * Blocking SIGCHLD around the call would not close it, as another thread may take
+ * the signal. Once the final disposition is in place, call the handler of libuv
+ * once: the waits only retry wait4() with WNOHANG, so a wake-up without an exited
+ * child costs one system call per wait and changes nothing.
+ * The handler of libuv takes the signal lock of libuv, and a signal that came in
+ * on this thread meanwhile would run the same handler and wait for that lock
+ * forever, so all signals stay blocked here as libuv itself does around the lock. */
+static void swow_signal_sigchld_notify_event_loop(void (*event_loop_handler)(int))
+{
+    sigset_t all;
+    sigset_t saved;
+    int saved_errno;
+
+    if (event_loop_handler == NULL) {
+        return;
+    }
+    saved_errno = errno;
+    sigfillset(&all);
+    if (pthread_sigmask(SIG_SETMASK, &all, &saved) == 0) {
+        event_loop_handler(SIGCHLD);
+        (void) pthread_sigmask(SIG_SETMASK, &saved, NULL);
+    }
+    errno = saved_errno;
+}
+
 static PHP_FUNCTION(swow_pcntl_signal)
 {
     zend_long signo;
@@ -264,11 +297,15 @@ static PHP_FUNCTION(swow_pcntl_signal)
                 /* the default action and the handler of libuv both leave the children to
                  * the waits, so the waits of libuv can have the signal back */
                 (void) sigaction(SIGCHLD, &swow_signal_sigchld_event_loop_action, NULL);
+                swow_signal_sigchld_notify_event_loop(swow_signal_sigchld_event_loop_action.sa_handler);
             }
             swow_signal_sigchld_event_loop_handler = NULL;
         }
     } else {
         swow_signal_wrap(signo);
+        if (signo == SIGCHLD) {
+            swow_signal_sigchld_notify_event_loop(swow_signal_sigchld_event_loop_handler);
+        }
     }
 }
 
