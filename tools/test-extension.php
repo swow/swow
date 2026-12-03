@@ -112,7 +112,12 @@ PHP => <<<'PHP'
             return $data;
 PHP,
     ];
+    // The downloaded run-tests.php has LF line endings, but a Windows checkout (core.autocrlf)
+    // gives the heredocs above CRLF, so compare both with LF; otherwise no fix applies there.
+    $runTestsContents = str_replace("\r\n", "\n", $runTestsContents);
     foreach ($timeoutFixes as $search => $replace) {
+        $search = str_replace("\r\n", "\n", $search);
+        $replace = str_replace("\r\n", "\n", $replace);
         $runTestsContents = str_replace($search, $replace, $runTestsContents, $count);
         if ($count !== 1) {
             warn('run-tests.php changed upstream, a hung test may not be stopped by its timeout; update tools/test-extension.php');
