@@ -93,12 +93,12 @@ namespace Swow
 {
     class Extension
     {
-        public const VERSION = '2.2.0';
-        public const VERSION_ID = 20200;
+        public const VERSION = '2.2.1-dev';
+        public const VERSION_ID = 20201;
         public const MAJOR_VERSION = 2;
         public const MINOR_VERSION = 2;
-        public const RELEASE_VERSION = 0;
-        public const EXTRA_VERSION = '';
+        public const RELEASE_VERSION = 1;
+        public const EXTRA_VERSION = 'dev';
 
         /**
          * Check whether the extension was built with the library.
