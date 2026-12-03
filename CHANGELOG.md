@@ -1,3 +1,234 @@
+# v2.2.0
+
+> Release Date: 2026-12-03 | 发布日期：2026-12-03
+
+> "The strongest of all warriors are these two: Time and Patience." —— Leo Tolstoy, War and Peace
+>
+> 「最强大的战士只有两个：时间和耐心」 —— 列夫·托尔斯泰《战争与和平》
+
+### Version Highlights | 版本亮点
+
+**Waiting that never blocks, and waiting that a signal can end.**
+
+**等待不再阻塞，信号可以结束等待。**
+
+Swow 2.2 is about waiting. The `Io\Poll` API that PHP 8.6 introduces now suspends only the calling coroutine, and it is available from PHP 8.1 on. Pipes, socket pairs, ext/sockets and the waits for child processes stop blocking the process. A signal handled through `pcntl` ends a wait right away instead of waiting for it to return. The DNS record functions become coroutine-friendly on musl, which covers Alpine Linux images.
+
+Swow 2.2 的主题是「等待」。PHP 8.6 引入的 `Io\Poll` API 现在只挂起调用它的协程，并且从 PHP 8.1 起就可以使用。管道、socket 对、ext/sockets 以及对子进程的等待不再阻塞进程。通过 `pcntl` 处理的信号会立刻结束等待，不必等到等待自己返回。DNS 记录查询函数在 musl 上也完成了协程化，覆盖 Alpine Linux 镜像。
+
+| | 2.2 at a glance | 2.2 速览 |
+| --- | --- | --- |
+| 🗳️ | **Coroutine-aware `Io\Poll`**: `wait()` suspends only the calling coroutine, on PHP 8.1 and later | **协程化的 `Io\Poll`**：`wait()` 只挂起调用它的协程，支持 PHP 8.1 及以上 |
+| ⏱️ | **`Time\Duration` before PHP 8.6**: the class PHP 8.6 ships, for PHP 8.1 through 8.5 | **PHP 8.6 之前的 `Time\Duration`**：为 PHP 8.1 至 8.5 提供 PHP 8.6 自带的这个类 |
+| 🧩 | **More blocking calls covered**: pipes, `stream_socket_pair()`, ext/sockets, `pcntl_wait()` and `popen()` suspend only the calling coroutine | **更多阻塞调用完成协程化**：管道、`stream_socket_pair()`、ext/sockets、`pcntl_wait()` 与 `popen()` 只挂起调用它的协程 |
+| 🚦 | **Signals end waits**: a `pcntl` handler runs at once and the wait reports the interruption | **信号结束等待**：`pcntl` 处理函数立即执行，等待会报告自己被打断 |
+| 🧭 | **DNS records on musl**: `dns_get_record()`, `dns_get_mx()` and `dns_check_record()` no longer block on Alpine Linux | **musl 上的 DNS 记录查询**：`dns_get_record()`、`dns_get_mx()`、`dns_check_record()` 在 Alpine Linux 上不再阻塞 |
+| 🔐 | **Stricter TLS peer names on demand**: two options tighten how a certificate may name a host | **按需收紧 TLS 对端名称检查**：两个选项用于收紧证书匹配主机名的规则 |
+
+## 🗳️ Coroutine-aware Io\Poll | 协程化的 Io\Poll
+
+**PHP 8.6 brings a polling API. Its `wait()` used to stop every coroutine in the thread.**
+
+**PHP 8.6 带来了一套轮询 API，它的 `wait()` 过去会让线程内所有协程停下来。**
+
+PHP 8.6 ships the `Io\Poll` classes, and their `wait()` blocks the thread. Swow replaces them with an implementation whose `wait()` suspends only the calling coroutine. Class names, signatures, exception types and error codes stay the same, so code written for PHP 8.6 runs unchanged. The same classes are also available on PHP 8.1 through 8.5, on Linux, macOS and Windows.
+
+PHP 8.6 自带 `Io\Poll` 系列类，它们的 `wait()` 会阻塞线程。Swow 用自己的实现替换了它们，`wait()` 只挂起调用它的协程。类名、方法签名、异常类型和错误码保持不变，为 PHP 8.6 编写的代码无需修改即可运行。同一套类在 PHP 8.1 至 8.5 上也可以使用，支持 Linux、macOS 与 Windows。
+
+```php
+use Io\Poll\Context;
+use Io\Poll\Event;
+use Swow\Coroutine;
+use Time\Duration;
+
+[$reader, $writer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+
+$context = new Context();
+$context->add(new StreamPollHandle($reader), [Event::Read], 'reader');
+
+// This coroutine runs while the main coroutine waits.
+Coroutine::run(static function () use ($writer): void {
+    usleep(10_000);
+    fwrite($writer, 'ping');
+});
+
+foreach ($context->wait(Duration::fromMilliseconds(500)) as $watcher) {
+    echo $watcher->getData(), " is readable\n"; // reader is readable
+}
+```
+
+| Behavior | Detail | 说明 |
+| --- | --- | --- |
+| Concurrent waits on one context | Queued in call order, each timeout counts from its own call | 同一个 context 上的并发等待按调用顺序排队，各自的超时从自己的调用开始计算 |
+| Changes during a wait | A watcher added or removed by another coroutine takes effect in the running wait | 其它协程在等待期间添加或移除的 watcher 会在这次等待中生效 |
+| `Io\Poll\Backend` | Maps to the mechanism the event loop actually polls with | 对应事件循环实际使用的轮询机制 |
+| `Event::EdgeTriggered` | Refused, because the event loop is level triggered only | 不支持，因为事件循环只有水平触发 |
+| `swow.async_iopoll` | Enabled by default; set it to `Off` to keep the classes of PHP | 默认开启；设为 `Off` 可保留 PHP 自带的类 |
+
+`Time\Duration`, which `wait()` takes as its timeout, is backported to PHP 8.1 through 8.5 as well. Its arithmetic, methods and object handlers are copied from the date extension, so the results match the class of PHP 8.6.
+
+`wait()` 用作超时参数的 `Time\Duration` 也一并提供给了 PHP 8.1 至 8.5。它的运算、方法与对象处理器都取自 date 扩展，结果与 PHP 8.6 自带的类一致。
+
+## 🧩 More blocking calls covered | 更多阻塞调用完成协程化
+
+**Some everyday calls still stopped every coroutine. 2.2 closes most of those gaps.**
+
+**一些日常调用仍然会让所有协程停下来，2.2 填上了其中的大部分。**
+
+Several calls looked hooked but still blocked the whole process: a stream that PHP opens around an existing socket waited in a blocking `poll()`, ext/sockets was not covered at all, and waiting for a child process stopped everything. They now wait on the event loop or on a worker thread, and results, warnings, error codes and timeouts stay those of native PHP.
+
+有几类调用看上去已经被 hook，实际上仍然阻塞整个进程：PHP 基于已有 socket 打开的流在阻塞的 `poll()` 里等待，ext/sockets 完全没有覆盖，等待子进程会让一切停下。现在它们在事件循环或工作线程上等待，返回值、警告、错误码与超时仍然和原生 PHP 一致。
+
+```php
+use Swow\Coroutine;
+use Swow\Sync\WaitReference;
+
+[$a, $b] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+$wr = new WaitReference();
+
+// Before 2.2 this read blocked the process, so the writer below never ran.
+Coroutine::run(static function () use ($a, $wr): void {
+    echo fread($a, 4), "\n"; // ping
+});
+Coroutine::run(static function () use ($b, $wr): void {
+    fwrite($b, 'ping');
+});
+
+WaitReference::wait($wr);
+```
+
+| Call | In 2.2 | 2.2 中的行为 |
+| --- | --- | --- |
+| `stream_socket_pair()`, `proc_open()` `socket` descriptors, `php://fd/N` on a socket | Wait on the event loop | 在事件循环上等待 |
+| Pipes of `proc_open()`, `popen()`, `exec()` and its family, FIFOs | Wait on the event loop instead of holding a pool thread until the command exits | 在事件循环上等待，不再占用线程池线程直到命令退出 |
+| `pclose()`, and the exit of `exec()`, `shell_exec()`, `system()`, `passthru()` commands | Waited for on a worker thread | 在工作线程上等待 |
+| ext/sockets: `socket_accept()`, `socket_connect()`, `socket_read()`, `socket_write()`, `socket_recv*()`, `socket_send*()`, `socket_select()` | Wait on the event loop, honoring `SO_RCVTIMEO` and `SO_SNDTIMEO` | 在事件循环上等待，遵守 `SO_RCVTIMEO` 与 `SO_SNDTIMEO` |
+| `pcntl_wait()`, `pcntl_waitpid()` | Wait on the event loop; `WNOHANG` keeps the native call | 在事件循环上等待；`WNOHANG` 仍使用原生调用 |
+
+ext/sockets, the `pcntl` waits and the command functions are covered on UNIX-like systems. Not covered yet: `mail()`, `pcntl_waitid()`, and extensions that do their own network I/O, such as `pgsql`, `ftp`, `ldap`, `snmp` and the lock waits of SQLite.
+
+ext/sockets、`pcntl` 的等待与命令执行函数的覆盖范围是类 UNIX 系统。尚未覆盖：`mail()`、`pcntl_waitid()`，以及自行完成网络 I/O 的扩展，例如 `pgsql`、`ftp`、`ldap`、`snmp` 和 SQLite 的锁等待。
+
+## 🚦 Signals end waits | 信号结束等待
+
+**A signal handler should not have to wait for a sleep to finish.**
+
+**信号处理函数不应该等一次 sleep 结束才执行。**
+
+Until now a handler installed with `pcntl_signal()` only ran when the blocking point returned by itself, because the event loop hides `EINTR`. In 2.2 the signal wakes the wait, the handler runs, and the wait reports the interruption the way native PHP does.
+
+在此之前，用 `pcntl_signal()` 安装的处理函数要等阻塞点自行返回才会执行，因为事件循环屏蔽了 `EINTR`。在 2.2 中，信号会唤醒等待，处理函数随即执行，等待按原生 PHP 的方式报告自己被打断。
+
+| Wait | When a handled signal arrives | 收到已处理的信号时 |
+| --- | --- | --- |
+| `sleep()`, `usleep()`, `msleep()`, `time_nanosleep()` | Return early and report the time left | 提前返回，并报告剩余时间 |
+| `stream_select()` | Returns `false` with an `EINTR` warning | 返回 `false` 并产生 `EINTR` 警告 |
+| `Io\Poll\Context::wait()` | Reports `ERROR_INTERRUPTED` | 报告 `ERROR_INTERRUPTED` |
+| `socket_select()` | Returns `false`, and `socket_last_error()` is `EINTR` | 返回 `false`，`socket_last_error()` 为 `EINTR` |
+| Reads, writes and accepts on streams and ext/sockets | Keep waiting, as system calls restarted by `SA_RESTART` do | 继续等待，与被 `SA_RESTART` 重新启动的系统调用一致 |
+| `Swow\Sync\WaitReference` | Keeps waiting with its remaining timeout, because the caller cannot wait again | 带着剩余超时继续等待，因为调用方无法再次等待 |
+
+A program that installs no handler is not affected, and a signal set to `SIG_DFL` or `SIG_IGN` does not end a wait.
+
+没有安装处理函数的程序不受影响，设为 `SIG_DFL` 或 `SIG_IGN` 的信号也不会结束等待。
+
+## 🧭 DNS records on musl | musl 上的 DNS 记录查询
+
+**2.1 left Alpine Linux out. 2.2 brings it in.**
+
+**2.1 没有覆盖 Alpine Linux，2.2 补上了。**
+
+2.1 hooked the DNS record functions only where PHP uses `dns_search()` or `res_nsearch()`. musl provides neither, so `dns_get_record()`, `dns_get_mx()` and `dns_check_record()` (with `getmxrr()` and `checkdnsrr()`) still blocked the process on Alpine Linux. The `res_search()` of musl keeps no global state, so it now runs in the thread pool too, and the results stay the same as native PHP.
+
+2.1 只在 PHP 使用 `dns_search()` 或 `res_nsearch()` 的平台上 hook 了 DNS 记录查询函数。musl 两者都不提供，所以 `dns_get_record()`、`dns_get_mx()`、`dns_check_record()`（以及 `getmxrr()`、`checkdnsrr()`）在 Alpine Linux 上仍然阻塞进程。musl 的 `res_search()` 不依赖全局状态，现在它同样在线程池中执行，结果与原生 PHP 保持一致。
+
+## 🔐 Stricter TLS peer names on demand | 按需收紧 TLS 对端名称检查
+
+The peer name check follows PHP by default: the common name names a host when the certificate carries no DNS-ID, URI-ID or SRV-ID, and a wildcard may fill part of the left-most label. Two options tighten that. Both are read from the `ssl` stream context and from the options of `Swow\Socket::enableCrypto()`.
+
+对端名称检查默认与 PHP 一致：证书没有 DNS-ID、URI-ID 或 SRV-ID 时，通用名称（CN）可以用来匹配主机名；通配符可以只占最左侧标签的一部分。两个选项可以收紧这些规则，它们既可以写在 `ssl` 流上下文里，也可以传给 `Swow\Socket::enableCrypto()`。
+
+| Option | Effect | 作用 |
+| --- | --- | --- |
+| `peer_name_allow_cn => false` | Only the subjectAltName may name the host | 只允许用 subjectAltName 匹配主机名 |
+| `peer_name_strict_wildcard => true` | A wildcard must be the whole left-most label, as RFC 9525 6.3 requires | 通配符必须占据整个最左侧标签，符合 RFC 9525 6.3 |
+
+## ⚠️ Upgrading | 升级须知
+
+| Change | What to do | 变化 | 处理方式 |
+| --- | --- | --- | --- |
+| `Io\Poll` is taken over by default | Set `swow.async_iopoll=Off` to keep the classes of PHP 8.6; do not use `Event::EdgeTriggered` | 默认接管 `Io\Poll` | 需要 PHP 8.6 自带的类时设置 `swow.async_iopoll=Off`；不要使用 `Event::EdgeTriggered` |
+| A handled signal now ends `sleep()`, `usleep()`, `stream_select()` and other waits early | Check the return value and wait again where the full duration matters | 已处理的信号现在会提前结束 `sleep()`、`usleep()`、`stream_select()` 等等待 | 需要等满时长的地方检查返回值并再次等待 |
+| A second coroutine that reads a pipe or a socket pair stream while another one waits to read it is refused with `EBUSY` | Give each such stream one reader, as for Swow sockets | 一个协程正在等待读取管道或 socket 对的流时，第二个协程的读取会以 `EBUSY` 被拒绝 | 这类流只安排一个读取者，与 Swow socket 的规则相同 |
+| Swow Library requires Swow extension `^2.2.0` | Update the extension together with the library | Swow Library 要求 Swow 扩展 `^2.2.0` | 扩展与 Library 一起更新 |
+
+<details>
+<summary><b>Full changelog | 完整变更列表</b> (22 entries | 22 条)</summary>
+
+## 🐣 What's New | 什么是牛的
+
++ Take over `Io\Poll` with coroutines: `wait()` suspends only the calling coroutine, on PHP 8.1 and later, controlled by `swow.async_iopoll`<br>
+  用协程接管 `Io\Poll`：`wait()` 只挂起调用它的协程，支持 PHP 8.1 及以上，由 `swow.async_iopoll` 控制 (46da6659) [@dixyes]
++ Backport `Time\Duration` to PHP 8.1 through 8.5<br>
+  为 PHP 8.1 至 8.5 提供 `Time\Duration` (9560f2b5) [@dixyes]
++ Wait for pipes and for the streams PHP opens around an existing socket (`stream_socket_pair()`, `proc_open()` `socket` descriptors, `php://fd/N`) on the event loop<br>
+  管道以及 PHP 基于已有 socket 打开的流（`stream_socket_pair()`、`proc_open()` 的 `socket` 描述符、`php://fd/N`）改为在事件循环上等待 (b83e0237, 78f4199f, 10c169ca) [@twosee]
++ Wait for the blocking calls of ext/sockets on the event loop on UNIX-like systems<br>
+  类 UNIX 系统上 ext/sockets 的阻塞调用改为在事件循环上等待 (02233525, cf19303c, c59e2e0d) [@twosee]
++ Wait for the children of `pcntl_wait()` and `pcntl_waitpid()` on the event loop, also when another coroutine installs a `SIGCHLD` handler meanwhile<br>
+  `pcntl_wait()` 与 `pcntl_waitpid()` 改为在事件循环上等待子进程，其它协程在此期间安装 `SIGCHLD` 处理函数时也能正常返回 (1b01cbc0, 3665b786) [@twosee]
++ Wait for `popen()`ed commands to exit on a worker thread, which covers `pclose()`, `exec()`, `shell_exec()`, `system()` and `passthru()`<br>
+  在工作线程上等待 `popen()` 启动的命令退出，覆盖 `pclose()`、`exec()`、`shell_exec()`、`system()` 与 `passthru()` (05af48b6, 2d8761b4) [@twosee]
++ End the waits of a signal early: a `pcntl` handler runs at once, `Io\Poll`, `stream_select()`, `socket_select()` and the sleep functions report the interruption, and reads, writes and accepts keep waiting<br>
+  信号到达时提前结束等待：`pcntl` 处理函数立即执行，`Io\Poll`、`stream_select()`、`socket_select()` 与 sleep 系列函数会报告自己被打断，读、写与 accept 继续等待 (26f54d78, 87c1a7b7, d44fac62) [@dixyes] [@twosee]
++ Hook `dns_get_record()`, `dns_get_mx()` and `dns_check_record()` on musl<br>
+  在 musl 上 hook `dns_get_record()`、`dns_get_mx()` 与 `dns_check_record()` (9d81e4e2, f9224924) [@twosee]
++ Add the `peer_name_allow_cn` and `peer_name_strict_wildcard` options that tighten the TLS peer name check<br>
+  新增收紧 TLS 对端名称检查的选项 `peer_name_allow_cn` 与 `peer_name_strict_wildcard` (bb07188f) [@dixyes]
+
+## ✨ What's Enhanced | 加强了啥
+
++ Adopt the PHP 8.7 internal API changes and list PHP 8.1 through 8.7 as supported<br>
+  适配 PHP 8.7 的内部 API 变化，并把支持范围标为 PHP 8.1 至 8.7 (13722ef0, 60291024, 380a6498, 95daa3b4) [@dixyes]
++ Sync the hooked cURL, DNS, filesystem, OpenSSL, PostgreSQL and date code with upstream PHP; `dns_get_record()` no longer returns a record with missing keys after a parse failure<br>
+  将被 hook 的 cURL、DNS、文件系统、OpenSSL、PostgreSQL 与 date 代码与上游 PHP 同步；`dns_get_record()` 解析失败后不再返回缺少键的记录 (43412ba0, 8a626dc2, 6e2812c2, 77965cbe, 9720f9e1, b3e2de30, b63f3e02) [@dixyes]
++ Replace the certificate name lookups that OpenSSL 4 deprecated<br>
+  替换 OpenSSL 4 弃用的证书名称查询接口 (f76ee1f1) [@dixyes]
+
+## 🐛 What's Fixed | 什么修了
+
+* Fix a dangling running statement in the PostgreSQL hook after a failed `PDO::query()`, which the next lazy statement read as freed memory<br>
+  修复 PostgreSQL hook 在 `PDO::query()` 失败后残留的运行中语句指针，下一条惰性语句会读到已释放的内存 (05c6d362) [@dixyes]
+* Fix `proc_close()` returning `-1` instead of the exit status that `proc_get_status()` cached on PHP 8.3 and later<br>
+  修复 PHP 8.3 及以上 `proc_close()` 返回 `-1`，而不是 `proc_get_status()` 已缓存的退出状态 (58d2cd1c) [@twosee]
+* Fix pipes left in non-blocking mode after `stream_select()` or `Io\Poll` watched them, which made later reads and writes fail with `EAGAIN`<br>
+  修复 `stream_select()` 或 `Io\Poll` 监听过的管道停留在非阻塞模式，导致之后的读写以 `EAGAIN` 失败 (906b2394, a580e6af) [@twosee]
+
+## 👻 What's Removed | 什么移除了
+
+没有移除任何东西。
+
+## 📦 Internal | 内部
+
++ Speed up CI: run Windows extension tests in parallel, run a reduced matrix on feature branch pushes, skip documentation-only changes, and stop hung tests at their timeout<br>
+  加快 CI：并行运行 Windows 扩展测试，特性分支推送使用精简矩阵，跳过仅改文档的变更，并让卡住的测试在超时后停止 (9884364d, 0127ae08, b1ead67f, 003f1ac8, 5c0d3eb4, 6dde1c16, 3313ce61, 80ab2586) [@twosee]
++ Fall back to other public registries when distro image pulls are throttled<br>
+  发行版镜像拉取被限流时改用其它公共镜像源 (71048229) [@twosee]
++ Add and fix tests for `Io\Poll`, TLS and streams closed while another coroutine reads them<br>
+  新增并修正 `Io\Poll`、TLS 以及「流被关闭时另一个协程正在读取」的测试 (0819f8f8, 2a115450, 8a84ccd7, c038dd84, 09a03897, 03d6072d) [@dixyes]
++ Fix the source marker update for a file that tracks several upstream sources<br>
+  修复跟踪多个上游源文件时的源标记更新 (5d68e727) [@dixyes]
++ List the newly covered calls and what is not covered yet in the README<br>
+  在 README 中列出新覆盖的调用与尚未覆盖的部分 (863bae44) [@twosee]
++ Check pipe concurrency by ordering instead of elapsed time, and format the coroutine coverage tests<br>
+  管道并发测试改为按顺序判断而不是按耗时判断，并整理协程化覆盖测试的格式 (54a5d1ba, 94b21f58) [@twosee]
++ Sync libcat dependencies<br>
+  同步 libcat 依赖 (f58579c7, 3ae07d1c, 853af271) [@dixyes] [@twosee]
+
+</details>
+
+---
+
 # v2.1.0
 
 > Release Date: 2026-11-28 | 发布日期：2026-11-28
