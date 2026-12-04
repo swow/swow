@@ -64,6 +64,15 @@
 #endif
 #include "ext/sockets/php_sockets.h"
 
+/* before PHP 8.2 these names live inside sockets.c, and the values are the ones
+ * ext/sockets registers as constants on every version */
+#ifndef PHP_NORMAL_READ
+# define PHP_NORMAL_READ 0x0001
+#endif
+#ifndef PHP_BINARY_READ
+# define PHP_BINARY_READ 0x0002
+#endif
+
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
