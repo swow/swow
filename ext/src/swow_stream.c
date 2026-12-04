@@ -2238,7 +2238,7 @@ static int swow_stream_native_socket_set_option(php_stream *stream, int option, 
             bool skip_poll;
             if (value == -1) {
                 if (sock->timeout.tv_sec == -1) {
-                    tv.tv_sec = FG(default_socket_timeout);
+                    tv.tv_sec = SWOW_DEFAULT_SOCKET_TIMEOUT;
                     tv.tv_usec = 0;
                 } else {
                     tv = sock->timeout;
