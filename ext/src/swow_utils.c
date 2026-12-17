@@ -26,7 +26,8 @@ static zend_object *swow_utils_handler_create_object(zend_class_entry *ce)
     swow_utils_handler_t *handler = swow_object_alloc(swow_utils_handler_t, ce, swow_utils_handler_handlers);
 
     cat_queue_init(&handler->node);
-    ZVAL_NULL(&handler->fcall.z_callable);
+    ZVAL_UNDEF(&handler->fcall.z_callable);
+    handler->fcall.fcc = empty_fcall_info_cache;
 
     return &handler->std;
 }
@@ -36,7 +37,9 @@ static void swow_utils_handler_free_object(zend_object *object)
     swow_utils_handler_t *handler = swow_utils_handler_get_from_object(object);
 
     cat_queue_remove(&handler->node);
-    swow_fcall_storage_release(&handler->fcall);
+    if (swow_fcall_storage_is_available(&handler->fcall)) {
+        swow_fcall_storage_release(&handler->fcall);
+    }
 
     zend_object_std_dtor(&handler->std);
 }
@@ -49,6 +52,7 @@ SWOW_API swow_utils_handler_t *swow_utils_handler_create(zval *z_callable)
 
     if (!swow_fcall_storage_create(&handler->fcall, z_callable)) {
         cat_update_last_error_with_previous("Util handler create failed");
+        zend_object_release(&handler->std);
         return NULL;
     }
 
@@ -85,7 +89,9 @@ ZEND_END_ARG_INFO()
 
 static PHP_METHOD(Swow_Utils_Handler, __construct)
 {
-    ZEND_UNREACHABLE();
+    /* the handler object comes from the API that registers one */
+    zend_throw_error(NULL, "%s can not be constructed directly", ZEND_THIS_NAME);
+    RETURN_THROWS();
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_Utils_Handler_remove, 0, 0, IS_VOID, 0)
@@ -143,7 +149,7 @@ static HashTable *swow_utils_handler_get_gc(zend_object *object, zval **gc_data,
 {
     swow_utils_handler_t *handler = swow_utils_handler_get_from_object(object);
 
-    if (Z_ISNULL(handler->fcall.z_callable)) {
+    if (!swow_fcall_storage_is_available(&handler->fcall)) {
         *gc_data = NULL;
         *gc_count = 0;
     } else {
