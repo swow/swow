@@ -335,27 +335,92 @@ SWOW_API bool swow_fcall_storage_is_available(const swow_fcall_storage_t *fcall)
 
 SWOW_API bool swow_fcall_storage_create(swow_fcall_storage_t *fcall, zval *z_callable)
 {
+#ifdef IS_CALLABLE_SUPPRESS_DEPRECATIONS
+# define SWOW_FCALL_RECHECK_FLAGS IS_CALLABLE_SUPPRESS_DEPRECATIONS
+#else
+# define SWOW_FCALL_RECHECK_FLAGS 0
+#endif
     if (Z_TYPE_P(z_callable) == IS_PTR) {
-        *fcall = *((swow_fcall_storage_t *) Z_PTR_P(z_callable));
+        swow_fcall_storage_t *source = (swow_fcall_storage_t *) Z_PTR_P(z_callable);
+        *fcall = *source;
         Z_TRY_ADDREF(fcall->z_callable);
+        if (UNEXPECTED(fcall->fcc.function_handler == NULL)) {
+            /* Z_PARAM_FUNC frees EG(trampoline) and clears function_handler during parsing */
+            char *error = NULL;
+            bool is_callable = zend_is_callable_ex(&fcall->z_callable, NULL, SWOW_FCALL_RECHECK_FLAGS, NULL, &fcall->fcc, &error);
+            if (UNEXPECTED(!is_callable || EG(exception) != NULL)) {
+                cat_update_last_error(CAT_EMISUSE, "The argument passed in is not callable (%s)", error != NULL ? error : "unknown");
+                if (error != NULL) {
+                    efree(error);
+                }
+                if (is_callable) {
+                    zend_release_fcall_info_cache(&fcall->fcc);
+                }
+                memset(&fcall->fcc, 0, sizeof(fcall->fcc));
+                zval_ptr_dtor(&fcall->z_callable);
+                ZVAL_UNDEF(&fcall->z_callable);
+                return false;
+            }
+            if (error != NULL) {
+                efree(error);
+            }
+            if (UNEXPECTED(fcall->fcc.function_handler == &EG(trampoline))) {
+                zend_function *copy = (zend_function *) emalloc(sizeof(zend_function));
+                memcpy(copy, fcall->fcc.function_handler, sizeof(zend_function));
+                fcall->fcc.function_handler->common.function_name = NULL;
+                fcall->fcc.function_handler = copy;
+            }
+        } else if (UNEXPECTED(fcall->fcc.function_handler == &EG(trampoline))) {
+            zend_function *copy = (zend_function *) emalloc(sizeof(zend_function));
+            memcpy(copy, fcall->fcc.function_handler, sizeof(zend_function));
+            fcall->fcc.function_handler->common.function_name = NULL;
+            fcall->fcc.function_handler = copy;
+            source->fcc.function_handler = NULL;
+        } else if (UNEXPECTED(fcall->fcc.function_handler->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE)) {
+            zend_function *copy = (zend_function *) emalloc(sizeof(zend_function));
+            memcpy(copy, fcall->fcc.function_handler, sizeof(zend_function));
+            if (copy->common.function_name != NULL) {
+                zend_string_addref(copy->common.function_name);
+            }
+            fcall->fcc.function_handler = copy;
+        }
     } else {
-        char *error;
-        if (!zend_is_callable_ex(z_callable, NULL, 0, NULL, &fcall->fcc, &error)) {
-            cat_update_last_error(CAT_EMISUSE, "The argument passed in is not callable (%s)", error);
-            efree(error);
+        char *error = NULL;
+        bool is_callable = zend_is_callable_ex(z_callable, NULL, 0, NULL, &fcall->fcc, &error);
+        if (UNEXPECTED(!is_callable || EG(exception) != NULL)) {
+            cat_update_last_error(CAT_EMISUSE, "The argument passed in is not callable (%s)", error != NULL ? error : "unknown");
+            if (error != NULL) {
+                efree(error);
+            }
+            if (is_callable) {
+                zend_release_fcall_info_cache(&fcall->fcc);
+            }
+            memset(&fcall->fcc, 0, sizeof(fcall->fcc));
+            ZVAL_UNDEF(&fcall->z_callable);
             return false;
         }
         ZEND_ASSERT(!error);
+        if (UNEXPECTED(fcall->fcc.function_handler == &EG(trampoline))) {
+            zend_function *copy = (zend_function *) emalloc(sizeof(zend_function));
+            memcpy(copy, fcall->fcc.function_handler, sizeof(zend_function));
+            fcall->fcc.function_handler->common.function_name = NULL;
+            fcall->fcc.function_handler = copy;
+        }
         ZVAL_COPY(&fcall->z_callable, z_callable);
     }
+#undef SWOW_FCALL_RECHECK_FLAGS
 
     return true;
 }
 
 SWOW_API void swow_fcall_storage_release(swow_fcall_storage_t *fcall)
 {
-    zval_ptr_dtor(&fcall->z_callable);
+    zval z_callable;
+
+    ZVAL_COPY_VALUE(&z_callable, &fcall->z_callable);
     ZVAL_UNDEF(&fcall->z_callable);
+    zend_release_fcall_info_cache(&fcall->fcc);
+    zval_ptr_dtor(&z_callable);
 }
 
 /* function caller */
@@ -380,11 +445,26 @@ SWOW_API zend_result swow_call_function_anyway(zend_fcall_info *fci, zend_fcall_
     /* the callback may bail out, so these values must survive the longjmp */
     volatile zend_result ret = FAILURE;
     volatile bool bailout = false;
+    zend_fcall_info_cache call_cache = empty_fcall_info_cache;
+    const bool has_trampoline = fci_cache != NULL && fci_cache->function_handler != NULL &&
+        UNEXPECTED((fci_cache->function_handler->common.fn_flags & ZEND_ACC_CALL_VIA_TRAMPOLINE) != 0);
+    if (UNEXPECTED(has_trampoline)) {
+        zend_function *copy = (zend_function *) emalloc(sizeof(zend_function));
+        memcpy(copy, fci_cache->function_handler, sizeof(zend_function));
+        if (copy->common.function_name != NULL) {
+            zend_string_addref(copy->common.function_name);
+        }
+        call_cache = *fci_cache;
+        call_cache.function_handler = copy;
+    }
     zend_try {
-        ret = zend_call_function(fci, fci_cache);
+        ret = zend_call_function(fci, UNEXPECTED(has_trampoline) ? &call_cache : fci_cache);
     } zend_catch {
         bailout = true;
     } zend_end_try();
+    if (UNEXPECTED(!bailout && call_cache.function_handler != NULL)) {
+        zend_release_fcall_info_cache(&call_cache);
+    }
 
 #if PHP_VERSION_ID < 80600
     /* Restore only the callback's own pending exception before returning the
