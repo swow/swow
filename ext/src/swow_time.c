@@ -153,7 +153,7 @@ static PHP_FUNCTION(swow_nanosleep)
 /* }}} */
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_swow_sleep_until, ZEND_RETURN_VALUE, 1, _IS_BOOL, 0)
-    ZEND_ARG_TYPE_INFO(0, timestamp, IS_LONG, 0)
+    ZEND_ARG_TYPE_INFO(0, timestamp, IS_DOUBLE, 0)
 ZEND_END_ARG_INFO()
 
 /* {{{ proto bool time_sleep_until(float timestamp): bool
@@ -166,12 +166,24 @@ static PHP_FUNCTION(swow_sleep_until)
     uint64_t current_ns, target_ns, diff_ns;
     const uint64_t ns_per_sec = 1000000000;
 
+    const double top_target_sec = (double) (UINT64_MAX / ns_per_sec);
+
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_DOUBLE(target_secs)
     ZEND_PARSE_PARAMETERS_END();
 
     if (gettimeofday((struct timeval *) &tm, NULL) != 0) {
         RETURN_FALSE;
+    }
+
+    if (UNEXPECTED(!(target_secs >= 0 && target_secs <= top_target_sec))) {
+#if PHP_VERSION_ID >= 80200
+        zend_argument_value_error(1, "must be between 0 and %" PRIu64, (uint64_t) top_target_sec);
+        RETURN_THROWS();
+#else
+        php_error_docref(NULL, E_WARNING, "Argument #1 ($timestamp) must be between 0 and %" PRIu64, (uint64_t) top_target_sec);
+        RETURN_FALSE;
+#endif
     }
 
     target_ns = (uint64_t) (target_secs * ns_per_sec);
