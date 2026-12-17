@@ -35,6 +35,8 @@
 #  define CAT_HAVE_OS_SYNC_WAIT_ON_ADDRESS 1
 #  include <os/os_sync_wait_on_address.h>
 # endif
+#elif defined(__FreeBSD__)
+#include <sys/umtx.h>
 #endif
 
 #ifdef CAT_OS_WIN
@@ -146,6 +148,64 @@ static cat_bool_t cat_futex_wake_at(cat_futex_t *futex, int32_t count)
     int32_t waiters = count < 0 ? INT32_MAX : count;
 
     if ((int) syscall(SYS_futex, &futex->value, FUTEX_WAKE, (int) waiters, NULL, NULL, 0) < 0) {
+        cat_update_last_error_with_reason(cat_translate_sys_error(errno), "Futex wake failed");
+        return cat_false;
+    }
+
+    return cat_true;
+}
+
+#elif defined(__FreeBSD__)
+
+static cat_bool_t cat_futex_wait_at(cat_futex_t *futex, int32_t expected, cat_timeout_t timeout)
+{
+    cat_msec_t deadline = timeout > 0 ? cat_time_msec() + (cat_msec_t) timeout : 0;
+
+    for (;;) {
+        struct timespec wait;
+        void *timeout_size = NULL;
+        void *timeout_arg = NULL;
+
+        if (timeout > 0) {
+            cat_msec_t now = cat_time_msec();
+            cat_msec_t remaining = deadline > now ? deadline - now : 0;
+
+            if (remaining == 0) {
+                cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the value");
+                return cat_false;
+            }
+            wait.tv_sec = (time_t) (remaining / 1000);
+            wait.tv_nsec = (long) (remaining % 1000) * 1000000L;
+            timeout_size = (void *) sizeof(wait);
+            timeout_arg = &wait;
+        }
+
+        if (_umtx_op(&futex->value, UMTX_OP_WAIT_UINT, (u_long) (uint32_t) expected,
+                timeout_size, timeout_arg) == 0) {
+            return cat_true;
+        }
+
+        switch (errno) {
+        case EAGAIN:
+            cat_update_last_error(CAT_EAGAIN, "The value is not the expected one");
+            return cat_false;
+        case ETIMEDOUT:
+            cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the value");
+            return cat_false;
+        case EINTR:
+            continue;
+        default:
+            cat_update_last_error_with_reason(cat_translate_sys_error(errno), "Futex wait failed");
+            return cat_false;
+        }
+    }
+}
+
+static cat_bool_t cat_futex_wake_at(cat_futex_t *futex, int32_t count)
+{
+    int32_t waiters = count < 0 ? INT32_MAX : count;
+
+    if (_umtx_op(&futex->value, UMTX_OP_WAKE, (u_long) waiters, NULL, NULL) != 0) {
         cat_update_last_error_with_reason(cat_translate_sys_error(errno), "Futex wake failed");
         return cat_false;
     }

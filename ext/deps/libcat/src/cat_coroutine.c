@@ -78,6 +78,10 @@
 
 #ifdef CAT_COROUTINE_USE_TSAN
 # include <sanitizer/tsan_interface.h>
+# ifndef CAT_OS_WIN
+#  include <pthread.h>
+#  include <signal.h>
+# endif
 #endif
 
 #ifdef CAT_COROUTINE_USE_ASAN
@@ -169,10 +173,26 @@ static cat_coroutine_globals_t *cat_coroutine_own_block(void)
 
 CAT_API CAT_GLOBALS_DECLARE(cat_coroutine);
 
+static cat_always_inline void cat_coroutine_unlink_queued_wake(cat_coroutine_t *coroutine)
+{
+    if (unlikely(cat_atomic_uint32_load(&coroutine->wakeup_state) & CAT_COROUTINE_WAKEUP_STATE_QUEUED)) {
+        uint32_t state;
+        uv_mutex_lock(&CAT_COROUTINE_G(wakeup_lock));
+        state = cat_atomic_uint32_load(&coroutine->wakeup_state);
+        if (state & CAT_COROUTINE_WAKEUP_STATE_QUEUED) {
+            cat_queue_remove(&coroutine->wakeup.wakeup_node);
+            cat_atomic_uint32_store(&coroutine->wakeup_state,
+                state & ~CAT_COROUTINE_WAKEUP_STATE_QUEUED);
+        }
+        uv_mutex_unlock(&CAT_COROUTINE_G(wakeup_lock));
+    }
+}
+
 CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine)
 {
     cat_coroutine_globals_t *target;
     uv_async_t *handle;
+    uint32_t state;
 
     if (unlikely(coroutine == NULL)) {
         cat_update_last_error(CAT_EINVAL, "The coroutine is null");
@@ -208,13 +228,44 @@ CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine)
     }
 
     uv_mutex_lock(&target->wakeup_lock);
+    state = cat_atomic_uint32_load(&coroutine->wakeup_state);
+    if (state & (CAT_COROUTINE_WAKEUP_STATE_QUEUED | CAT_COROUTINE_WAKEUP_STATE_CLOSED)) {
+        /* the queue already holds this request or the coroutine is closing */
+        uv_mutex_unlock(&target->wakeup_lock);
+        return;
+    }
     coroutine->wakeup.wakeup_coroutine = coroutine;
+    cat_atomic_uint32_store(&coroutine->wakeup_state, state | CAT_COROUTINE_WAKEUP_STATE_QUEUED);
     cat_queue_push_back(&target->wakeup_queue, &coroutine->wakeup.wakeup_node);
     uv_mutex_unlock(&target->wakeup_lock);
 
     /* The only libuv call that is safe from another thread. It brings the
      * target loop out of its poll, where the queue is drained. */
     (void) uv_async_send(handle);
+}
+
+CAT_API void cat_coroutine_park_begin(void)
+{
+    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+
+    /* a coroutine parked without a handle of its own would let the loop return,
+     * so it holds the wakeup handle open until it runs again */
+    if (handle != NULL && CAT_COROUTINE_G(parked)++ == 0) {
+        uv_ref((uv_handle_t *) handle);
+    }
+}
+
+CAT_API void cat_coroutine_park_end(void)
+{
+    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+    cat_coroutine_t *current = CAT_COROUTINE_G(current);
+
+    if (handle != NULL && --CAT_COROUTINE_G(parked) == 0) {
+        uv_unref((uv_handle_t *) handle);
+    }
+    if (current != NULL) {
+        cat_coroutine_unlink_queued_wake(current);
+    }
 }
 
 CAT_API void cat_coroutine_run_wakeups(void)
@@ -230,7 +281,9 @@ CAT_API void cat_coroutine_run_wakeups(void)
     if (!cat_queue_empty(queue)) {
         /* Move the whole queue at once. Resuming a coroutine runs it, and it
          * may take this same lock when it comes back, so the lock has to go
-         * before any resume. */
+         * before any resume. A wake that arrives from here on waits for the
+         * next round, which keeps one round from resuming the same coroutine
+         * twice. */
         first = cat_queue_next(queue);
         last = cat_queue_prev(queue);
 
@@ -248,6 +301,14 @@ CAT_API void cat_coroutine_run_wakeups(void)
             cat_queue_front_data(&drained, cat_coroutine_t, wakeup.wakeup_node);
 
         cat_queue_remove(&coroutine->wakeup.wakeup_node);
+        /* the node is out of every list now, so a release during the resume
+         * below must not try to unlink it again */
+        cat_atomic_uint32_store(&coroutine->wakeup_state,
+            cat_atomic_uint32_load(&coroutine->wakeup_state) & ~CAT_COROUTINE_WAKEUP_STATE_QUEUED);
+        if (coroutine->state != CAT_COROUTINE_STATE_WAITING) {
+            /* the wake is stale, a coroutine that is not parked can not be resumed */
+            continue;
+        }
         cat_coroutine_schedule(coroutine, COROUTINE, "Woken by another thread");
     }
 }
@@ -262,6 +323,30 @@ CAT_API cat_bool_t cat_coroutine_wakeup_register(uv_async_t *handle)
     CAT_COROUTINE_G(wakeup_handle) = handle;
 
     return cat_true;
+}
+
+CAT_API void cat_coroutine_fork(void)
+{
+    cat_queue_t *queue = &CAT_COROUTINE_G(wakeup_queue);
+    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+    int error;
+
+    if (uv_mutex_trylock(&CAT_COROUTINE_G(wakeup_lock)) == 0) {
+        uv_mutex_unlock(&CAT_COROUTINE_G(wakeup_lock));
+        uv_mutex_destroy(&CAT_COROUTINE_G(wakeup_lock));
+    } else {
+        memset(&CAT_COROUTINE_G(wakeup_lock), 0, sizeof(CAT_COROUTINE_G(wakeup_lock)));
+    }
+    error = uv_mutex_init(&CAT_COROUTINE_G(wakeup_lock));
+    if (unlikely(error != 0)) {
+        CAT_CORE_ERROR_WITH_REASON(COROUTINE, error, "Coroutine wakeup lock re-init failed");
+    }
+
+    /* uv_loop_fork() clears the async pending flag, so re-arm the handle for
+     * wakes that were queued before fork() */
+    if (!cat_queue_empty(queue) && handle != NULL) {
+        (void) uv_async_send(handle);
+    }
 }
 
 CAT_API cat_bool_t cat_coroutine_module_init(void)
@@ -352,7 +437,7 @@ CAT_API cat_bool_t cat_coroutine_runtime_init(void)
         main_coroutine->tsan_fiber = __tsan_get_current_fiber();
 #endif
         main_coroutine->wakeup_target = cat_coroutine_own_block();
-        main_coroutine->wakeup_queue = &CAT_COROUTINE_G(wakeup_queue);
+        cat_atomic_uint32_init(&main_coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_NONE);
         CAT_COROUTINE_G(main) = main_coroutine;
         CAT_COROUTINE_G(current) = main_coroutine;
 
@@ -515,6 +600,39 @@ CAT_API cat_coroutine_switches_t cat_coroutine_get_global_switches(void)
     return CAT_COROUTINE_G(switches);
 }
 
+static void cat_coroutine_sync_wait_all_timers(void);
+
+#if defined(CAT_COROUTINE_USE_TSAN) && !defined(CAT_OS_WIN)
+/*
+ * ThreadSanitizer stores pending signals per fiber and discards asynchronous
+ * signals that arrive while __tsan_destroy_fiber() runs. Block asynchronous
+ * signals across fiber creation, switching, and destruction so pending signals
+ * flush first and new signals wait until an active fiber runs
+ */
+static __thread sigset_t cat_coroutine_tsan_switch_sigmask;
+
+static cat_always_inline void cat_coroutine_tsan_signal_block(sigset_t *saved_sigmask)
+{
+    sigset_t block_sigmask;
+    sigfillset(&block_sigmask);
+    sigdelset(&block_sigmask, SIGABRT);
+    sigdelset(&block_sigmask, SIGBUS);
+    sigdelset(&block_sigmask, SIGFPE);
+    sigdelset(&block_sigmask, SIGILL);
+    sigdelset(&block_sigmask, SIGSEGV);
+# ifdef SIGSYS
+    sigdelset(&block_sigmask, SIGSYS);
+# endif
+    sigdelset(&block_sigmask, SIGTRAP);
+    (void) pthread_sigmask(SIG_BLOCK, &block_sigmask, saved_sigmask);
+}
+
+static cat_always_inline void cat_coroutine_tsan_signal_restore(const sigset_t *saved_sigmask)
+{
+    (void) pthread_sigmask(SIG_SETMASK, saved_sigmask, NULL);
+}
+#endif
+
 static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
 {
     cat_coroutine_t *coroutine;
@@ -533,6 +651,11 @@ static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
         return;
     }
 #endif
+#if defined(CAT_COROUTINE_USE_TSAN) && !defined(CAT_OS_WIN)
+    if (coroutine->tsan_fiber != NULL) {
+        cat_coroutine_tsan_signal_restore(&cat_coroutine_tsan_switch_sigmask);
+    }
+#endif
 #ifdef CAT_COROUTINE_USE_ASAN
     CAT_ASSERT(coroutine->asan_fake_stack == NULL);
     __sanitizer_finish_switch_fiber(coroutine->asan_fake_stack, &coroutine->from->asan_stack, &coroutine->from->asan_stack_size);
@@ -540,6 +663,7 @@ static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
     if (unlikely(++CAT_COROUTINE_G(count) > CAT_COROUTINE_G(peak_count))) {
         CAT_COROUTINE_G(peak_count) = CAT_COROUTINE_G(count);
     }
+    cat_coroutine_sync_wait_all_timers();
     CAT_LOG_DEBUG(COROUTINE, "coroutine_start(" CAT_COROUTINE_ID_FMT ") (count: " CAT_COROUTINE_COUNT_FMT ")",
        coroutine->id, CAT_COROUTINE_G(count));
 #if defined(CAT_COROUTINE_USE_BOOST_CONTEXT)
@@ -557,6 +681,7 @@ static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
     coroutine->end_time = cat_coroutine_msec_time();
     /* finished */
     CAT_COROUTINE_G(count)--;
+    cat_coroutine_sync_wait_all_timers();
     CAT_LOG_DEBUG(COROUTINE, "coroutine_finish(" CAT_COROUTINE_ID_FMT ") (count: " CAT_COROUTINE_COUNT_FMT ")",
         coroutine->id, CAT_COROUTINE_G(count));
     /* mark as dead */
@@ -692,7 +817,7 @@ CAT_API cat_coroutine_t *cat_coroutine_create_ex(cat_coroutine_t *coroutine, cat
 
     /* init coroutine properties */
     coroutine->wakeup_target = cat_coroutine_own_block();
-    coroutine->wakeup_queue = &CAT_COROUTINE_G(wakeup_queue);
+    cat_atomic_uint32_init(&coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_NONE);
     coroutine->id = CAT_COROUTINE_G(last_id)++;
     coroutine->flags = flags | CAT_COROUTINE_FLAG_ACCEPT_DATA;
     coroutine->state = CAT_COROUTINE_STATE_WAITING;
@@ -723,7 +848,16 @@ CAT_API cat_coroutine_t *cat_coroutine_create_ex(cat_coroutine_t *coroutine, cat
 #ifdef CAT_COROUTINE_USE_TSAN
     /* Without the fiber ThreadSanitizer sees the coroutine stack as plain
      * memory, so the build still works but the reports are not reliable. */
+# ifndef CAT_OS_WIN
+    do {
+        sigset_t saved_sigmask;
+        cat_coroutine_tsan_signal_block(&saved_sigmask);
+        coroutine->tsan_fiber = __tsan_create_fiber(0);
+        cat_coroutine_tsan_signal_restore(&saved_sigmask);
+    } while (0);
+# else
     coroutine->tsan_fiber = __tsan_create_fiber(0);
+# endif
 #endif
 #ifndef CAT_COROUTINE_USE_THREAD_CONTEXT
     CAT_LOG_DEBUG(COROUTINE, "coroutine_create(function: %p, stack_size: %zu) = R" CAT_COROUTINE_ID_FMT " "
@@ -744,6 +878,22 @@ CAT_API void cat_coroutine_free(cat_coroutine_t *coroutine)
 {
     CAT_LOG_DEBUG(COROUTINE, "coroutine_close(id: " CAT_COROUTINE_ID_FMT ")", coroutine->id);
     CAT_ASSERT(!cat_coroutine_is_alive(coroutine) && "Coroutine can not be forced to close when it is running or waiting");
+    /* Unlink any queued wake and mark the coroutine closed under wakeup_lock
+     * so no late cross-thread wake can enqueue it after close begins */
+    do {
+        cat_coroutine_globals_t *target = (cat_coroutine_globals_t *) coroutine->wakeup_target;
+        if (target != NULL) {
+            uint32_t state;
+            uv_mutex_lock(&target->wakeup_lock);
+            state = cat_atomic_uint32_load(&coroutine->wakeup_state);
+            if (state & CAT_COROUTINE_WAKEUP_STATE_QUEUED) {
+                cat_queue_remove(&coroutine->wakeup.wakeup_node);
+            }
+            cat_atomic_uint32_store(&coroutine->wakeup_state,
+                (state & ~CAT_COROUTINE_WAKEUP_STATE_QUEUED) | CAT_COROUTINE_WAKEUP_STATE_CLOSED);
+            uv_mutex_unlock(&target->wakeup_lock);
+        }
+    } while (0);
 #ifdef CAT_COROUTINE_USE_THREAD_CONTEXT
     if (coroutine->start_time == 0) {
         coroutine->state = CAT_COROUTINE_STATE_DEAD;
@@ -772,7 +922,14 @@ CAT_API void cat_coroutine_free(cat_coroutine_t *coroutine)
 #endif
 #ifdef CAT_COROUTINE_USE_TSAN
     if (coroutine->tsan_fiber != NULL && coroutine->tsan_fiber != __tsan_get_current_fiber()) {
+# ifndef CAT_OS_WIN
+        sigset_t saved_sigmask;
+        cat_coroutine_tsan_signal_block(&saved_sigmask);
         __tsan_destroy_fiber(coroutine->tsan_fiber);
+        cat_coroutine_tsan_signal_restore(&saved_sigmask);
+# else
+        __tsan_destroy_fiber(coroutine->tsan_fiber);
+# endif
         coroutine->tsan_fiber = NULL;
     }
 #endif
@@ -817,6 +974,10 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 
     CAT_ASSERT((data == NULL || (coroutine->flags & CAT_COROUTINE_FLAG_ACCEPT_DATA)) && "Coroutine does not accept data");
 
+    /* the coroutine runs now, so a queued wake for it is stale. A wake that
+     * arrived before the switch is carried by its park flag */
+    cat_coroutine_unlink_queued_wake(coroutine);
+
     /* global switches++ */
     CAT_COROUTINE_G(switches)++;
     /* current switches++ */
@@ -849,6 +1010,11 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 #ifdef CAT_COROUTINE_USE_TSAN
     /* This must be the last call before the stack switch. */
     if (coroutine->tsan_fiber != NULL) {
+# ifndef CAT_OS_WIN
+        sigset_t saved_sigmask;
+        cat_coroutine_tsan_signal_block(&saved_sigmask);
+        cat_coroutine_tsan_switch_sigmask = saved_sigmask;
+# endif
         __tsan_switch_to_fiber(coroutine->tsan_fiber, 0);
     }
 #endif
@@ -863,6 +1029,11 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 #elif defined(CAT_COROUTINE_USE_BOOST_CONTEXT)
     cat_coroutine_transfer_t transfer = cat_coroutine_context_jump(coroutine->context, data);
     data = transfer.data;
+#endif
+#if defined(CAT_COROUTINE_USE_TSAN) && !defined(CAT_OS_WIN)
+    if (current_coroutine->tsan_fiber != NULL) {
+        cat_coroutine_tsan_signal_restore(&cat_coroutine_tsan_switch_sigmask);
+    }
 #endif
 #ifdef CAT_COROUTINE_USE_USER_TRANSFER_DATA
     data = current_coroutine->transfer_data;
@@ -883,7 +1054,17 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 #endif
     /* close the coroutine if it is finished */
     if (unlikely(coroutine->state == CAT_COROUTINE_STATE_DEAD)) {
+        /* the storage may go away with the release, so this is read first */
+        cat_bool_t allocated = !!(coroutine->flags & CAT_COROUTINE_FLAG_ALLOCATED);
         cat_coroutine_free(coroutine);
+        if (allocated) {
+            /* the storage is gone, so the field must not keep pointing at it */
+            current_coroutine->from = NULL;
+        } else {
+            /* the embedder owns this storage and reads the field to release its
+             * own part, which happens before the jump returns */
+            current_coroutine->flags |= CAT_COROUTINE_FLAG_RESUMER_FINISHED;
+        }
     }
 
     if (retval != NULL) {
@@ -929,6 +1110,16 @@ static cat_always_inline cat_bool_t cat_coroutine_check_resumability(const cat_c
             CAT_LOG_DEBUG_D(COROUTINE, "coroutine_" #action "(to: " CAT_COROUTINE_ID_FMT ")", to->id); \
         } \
     });
+
+static cat_always_inline void cat_coroutine_clear_finished_resumer(cat_coroutine_t *coroutine)
+{
+    /* the embedder read the finished resumer inside the jump, and its storage
+     * may be gone by now, so the field is cleared without looking at it */
+    if (unlikely(coroutine->flags & CAT_COROUTINE_FLAG_RESUMER_FINISHED)) {
+        coroutine->flags &= ~CAT_COROUTINE_FLAG_RESUMER_FINISHED;
+        coroutine->from = NULL;
+    }
+}
 
 CAT_API cat_bool_t cat_coroutine_resume(cat_coroutine_t *coroutine, cat_data_t *data, cat_data_t **retval)
 {
@@ -988,6 +1179,7 @@ CAT_API cat_bool_t cat_coroutine_resume(cat_coroutine_t *coroutine, cat_data_t *
     } while (0);
 
     cat_coroutine_jump(coroutine, data, retval);
+    cat_coroutine_clear_finished_resumer(CAT_COROUTINE_G(current));
 
     return cat_true;
 }
@@ -1024,6 +1216,7 @@ CAT_API cat_bool_t cat_coroutine_yield(cat_data_t *data, cat_data_t **retval)
     coroutine->next = NULL;
 
     cat_coroutine_jump(coroutine, data, retval);
+    cat_coroutine_clear_finished_resumer(current_coroutine);
 
     return cat_true;
 }
@@ -1149,9 +1342,31 @@ static void cat_coroutine_deadlock(cat_coroutine_deadlock_function_t deadlock)
     CAT_COROUTINE_G(deadlocked) = cat_false;
 }
 
+typedef struct cat_coroutine_wait_all_waiter_s {
+    cat_queue_node_t node;
+    cat_coroutine_t *coroutine;
+    cat_time_timeout_t *timer;
+    cat_bool_t timed_out;
+    cat_bool_t done;
+} cat_coroutine_wait_all_waiter_t;
+
 static cat_always_inline cat_bool_t cat_coroutine_is_unfinished(void)
 {
     return CAT_COROUTINE_G(count) > CAT_COROUTINE_G(waiter_count);
+}
+
+static void cat_coroutine_sync_wait_all_timers(void)
+{
+    cat_queue_t *waiters = &CAT_COROUTINE_G(waiters);
+    cat_queue_node_t *node = cat_queue_next(waiters);
+    cat_bool_t refed = cat_coroutine_is_unfinished();
+
+    while (node != waiters) {
+        cat_coroutine_wait_all_waiter_t *waiter =
+            cat_queue_data(node, cat_coroutine_wait_all_waiter_t, node);
+        cat_time_timeout_set_ref(waiter->timer, refed);
+        node = cat_queue_next(node);
+    }
 }
 
 static cat_data_t *cat_coroutine_scheduler_function(cat_data_t *data)
@@ -1161,10 +1376,13 @@ static cat_data_t *cat_coroutine_scheduler_function(cat_data_t *data)
 
     CAT_COROUTINE_G(scheduler) = coroutine;
     CAT_COROUTINE_G(count)--;
+    cat_coroutine_sync_wait_all_timers();
 
     cat_coroutine_yield(NULL, NULL);
 
-    while (!(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING)) {
+    /* the close request lives on the scheduler itself, because the coroutine
+     * that made it can finish and be released before the scheduler reads it */
+    while (!(coroutine->flags & CAT_COROUTINE_FLAG_SCHEDULER_CLOSING)) {
 
         scheduler.schedule();
 
@@ -1186,7 +1404,9 @@ static cat_data_t *cat_coroutine_scheduler_function(cat_data_t *data)
         cat_coroutine_notify_all();
     }
 
+    coroutine->flags &= ~CAT_COROUTINE_FLAG_SCHEDULER_CLOSING;
     CAT_COROUTINE_G(count)++;
+    cat_coroutine_sync_wait_all_timers();
     CAT_COROUTINE_G(scheduler) = NULL;
 
     return NULL;
@@ -1231,11 +1451,12 @@ CAT_API cat_coroutine_t *cat_coroutine_scheduler_close(void)
 
     /* wait all coroutines done before we close scheduler */
     while (1) {
-        if (cat_coroutine_wait_all()) {
+        if (cat_coroutine_wait_all() && cat_queue_empty(&CAT_COROUTINE_G(waiters))) {
             break;
         }
     }
 
+    coroutine->flags |= CAT_COROUTINE_FLAG_SCHEDULER_CLOSING;
     cat_coroutine_schedule(coroutine, COROUTINE, "Close scheduler");
 
     CAT_ASSERT(CAT_COROUTINE_G(scheduler) == NULL);
@@ -1248,41 +1469,109 @@ CAT_API cat_bool_t cat_coroutine_wait_all(void)
     return cat_coroutine_wait_all_ex(CAT_TIMEOUT_FOREVER);
 }
 
+static void cat_coroutine_wait_all_timeout_callback(cat_time_timeout_t *timer, cat_data_t *data)
+{
+    cat_coroutine_wait_all_waiter_t *waiter = (cat_coroutine_wait_all_waiter_t *) data;
+    cat_coroutine_t *coroutine = waiter->coroutine;
+
+    (void) timer;
+    if (coroutine == NULL) {
+        return;
+    }
+    waiter->coroutine = NULL;
+    waiter->timed_out = cat_true;
+    cat_coroutine_schedule(coroutine, TIME, "Wait all timeout");
+}
+
 CAT_API cat_bool_t cat_coroutine_wait_all_ex(cat_timeout_t timeout)
 {
     cat_coroutine_t *coroutine = CAT_COROUTINE_G(current);
-    cat_bool_t done, ret;
+    cat_coroutine_wait_all_waiter_t waiter = {
+        .coroutine = coroutine,
+        .timer = NULL,
+        .timed_out = cat_false,
+        .done = cat_false,
+    };
+    cat_bool_t ret;
 
-    cat_queue_push_back(&CAT_COROUTINE_G(waiters), &coroutine->waiter.node);
+    if (timeout == 0) {
+        cat_bool_t done;
+        /* a zero timeout asks for the state now, and the counter holds it */
+        CAT_COROUTINE_G(waiter_count)++;
+        done = !cat_coroutine_is_unfinished();
+        CAT_COROUTINE_G(waiter_count)--;
+        if (!done) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Wait all timed out");
+            return cat_false;
+        }
+        return cat_true;
+    }
+
+    if (timeout > 0) {
+        waiter.timer = cat_time_timeout_init(cat_coroutine_wait_all_timeout_callback, &waiter, timeout);
+        if (unlikely(waiter.timer == NULL)) {
+            cat_update_last_error_with_previous("Wait all failed");
+            return cat_false;
+        }
+    }
+
+    cat_queue_push_back(&CAT_COROUTINE_G(waiters), &waiter.node);
     CAT_COROUTINE_G(waiter_count)++;
+    /* Hold the loop open only while unfinished coroutines remain, so the
+     * scheduler wakes the waiter immediately once they finish. */
+    cat_coroutine_sync_wait_all_timers();
 
-    /* usually, it will be unlocked by event scheduler */
-    ret = cat_time_wait(timeout);
-    done = !!(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING);
+    ret = cat_coroutine_yield(NULL, NULL);
 
+    waiter.coroutine = NULL;
     CAT_COROUTINE_G(waiter_count)--;
-    cat_queue_remove(&coroutine->waiter.node);
+    cat_queue_remove(&waiter.node);
+    cat_coroutine_sync_wait_all_timers();
+    cat_time_timeout_close(waiter.timer);
 
-    if (!ret) {
+    if (unlikely(!ret)) {
         cat_update_last_error_with_previous("Wait all failed");
         return cat_false;
     }
-    if (!done) {
-        cat_update_last_error(CAT_ECANCELED, "Wait all has been canceled");
+    if (waiter.done) {
+        return cat_true;
+    }
+    if (waiter.timed_out) {
+        cat_update_last_error(CAT_ETIMEDOUT, "Wait all timed out");
         return cat_false;
     }
 
-    return cat_true;
+    cat_update_last_error(CAT_ECANCELED, "Wait all has been canceled");
+    return cat_false;
 }
 
 CAT_API void cat_coroutine_notify_all(void)
 {
     cat_queue_t *waiters = &CAT_COROUTINE_G(waiters);
     cat_coroutine_count_t count = CAT_COROUTINE_G(waiter_count);
+    cat_coroutine_count_t active_caller =
+        (CAT_COROUTINE_G(current) != CAT_COROUTINE_G(scheduler)) ? 1 : 0;
     /* Notice: coroutine may re-wait after resume immediately, so we must record count here,
      * otherwise it will always be resumed */
     while (count--) {
-        cat_coroutine_t *coroutine = cat_queue_front_data(waiters, cat_coroutine_t, waiter.node);
+        cat_coroutine_wait_all_waiter_t *waiter =
+            cat_queue_front_data(waiters, cat_coroutine_wait_all_waiter_t, node);
+        cat_coroutine_t *coroutine;
+        /* a resumed waiter can take another waiter with it, so the recorded count
+         * can outlast the queue */
+        if (unlikely(waiter == NULL)) {
+            break;
+        }
+        if (CAT_COROUTINE_G(count) > CAT_COROUTINE_G(waiter_count) + active_caller) {
+            /* a woken waiter started new work, so the rest wait for the next round */
+            break;
+        }
+        coroutine = waiter->coroutine;
+        if (unlikely(coroutine == NULL)) {
+            break;
+        }
+        waiter->coroutine = NULL;
+        waiter->done = cat_true;
         cat_coroutine_schedule(coroutine, COROUTINE, "Notify all");
     }
 }
@@ -1343,7 +1632,7 @@ CAT_API cat_coroutine_t *cat_coroutine_run(cat_coroutine_t *coroutine, cat_corou
 {
     cat_bool_t ret;
 
-    coroutine = cat_coroutine_create(NULL, function);
+    coroutine = cat_coroutine_create(coroutine, function);
 
     if (unlikely(coroutine == NULL)) {
         return NULL;

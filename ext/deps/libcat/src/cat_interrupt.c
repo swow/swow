@@ -26,15 +26,17 @@ static void cat_interrupt_poll_free_callback(uv_handle_t *handle)
 
 typedef enum cat_interrupt_drain_ret_e {
     CAT_INTERRUPT_DRAINED = 0,
-    CAT_INTERRUPT_DRAIN_FAILED = 1,
+    CAT_INTERRUPT_DRAIN_EMPTY = 1,
+    CAT_INTERRUPT_DRAIN_FAILED = 2,
     /* the writer closed its end, so the descriptor stays readable and the
      * watcher has to stop instead of waking every round */
-    CAT_INTERRUPT_DRAIN_EOF = 2,
+    CAT_INTERRUPT_DRAIN_EOF = 3,
 } cat_interrupt_drain_ret_t;
 
 static cat_interrupt_drain_ret_t cat_interrupt_drain(cat_os_socket_t fd)
 {
     char buffer[64];
+    cat_bool_t saw_data = cat_false;
 
     for (;;) {
         ssize_t nread;
@@ -46,6 +48,7 @@ static cat_interrupt_drain_ret_t cat_interrupt_drain(cat_os_socket_t fd)
         nread = read(fd, buffer, sizeof(buffer));
 #endif
         if (nread > 0) {
+            saw_data = cat_true;
             continue;
         }
         if (nread == 0) {
@@ -59,7 +62,7 @@ static cat_interrupt_drain_ret_t cat_interrupt_drain(cat_os_socket_t fd)
 #else
         if (cat_sys_errno == EAGAIN || cat_sys_errno == EWOULDBLOCK) {
 #endif
-            return CAT_INTERRUPT_DRAINED;
+            return saw_data ? CAT_INTERRUPT_DRAINED : CAT_INTERRUPT_DRAIN_EMPTY;
         }
         return CAT_INTERRUPT_DRAIN_FAILED;
     }
@@ -69,20 +72,19 @@ static cat_interrupt_drain_ret_t cat_interrupt_drain(cat_os_socket_t fd)
  * wait with no handle of its own does not let the loop return. The reference
  * stays while such a waiter is registered, so the embedder must end those waits
  * before it shuts the runtime down */
-static void cat_interrupt_poll_ref(cat_bool_t wanted)
+static void cat_interrupt_poll_ref(void)
 {
     uv_poll_t *poll = CAT_EVENT_G(interrupt_poll);
 
     if (poll == NULL) {
         return;
     }
+    /* the reference follows the queue, so one waiter leaving can not drop it
+     * while another waiter still depends on it */
     if (cat_queue_empty(&CAT_EVENT_G(interrupt_waits))) {
-        wanted = cat_false;
-    }
-    if (wanted) {
-        uv_ref((uv_handle_t *) poll);
-    } else {
         uv_unref((uv_handle_t *) poll);
+    } else {
+        uv_ref((uv_handle_t *) poll);
     }
 }
 
@@ -115,7 +117,7 @@ static void cat_interrupt_wake_waiters(void)
         waiter->interrupted = cat_true;
         waiter->wake(waiter);
     }
-    cat_interrupt_poll_ref(cat_false);
+    cat_interrupt_poll_ref();
 }
 
 /* Stop the watcher and give its handle back now. The handle must not stay
@@ -151,6 +153,11 @@ static void cat_interrupt_poll_callback(uv_poll_t *handle, int status, int event
     }
 
     drain_ret = cat_interrupt_drain(CAT_EVENT_G(interrupt_fd));
+    if (drain_ret == CAT_INTERRUPT_DRAIN_EMPTY) {
+        /* A stale byte drained before the wait started can still deliver an
+         * earlier IOCP or spurious readiness completion; ignore it. */
+        return;
+    }
     if (unlikely(drain_ret == CAT_INTERRUPT_DRAIN_FAILED)) {
         /* The descriptor can not be drained, so its readiness would wake this
          * callback again in every following round */
@@ -218,6 +225,9 @@ CAT_API cat_bool_t cat_interrupt_source_set(cat_os_socket_t fd)
     cat_interrupt_poll_retire();
     CAT_EVENT_G(interrupt_poll) = poll;
     CAT_EVENT_G(interrupt_fd) = fd;
+    /* a waiter that is already registered depends on this handle, and the new
+     * one starts unreferenced */
+    cat_interrupt_poll_ref();
 
 
     return cat_true;
@@ -267,7 +277,7 @@ CAT_API void cat_interrupt_waiter_register(cat_interrupt_waiter_t *waiter)
     cat_queue_push_back(&CAT_EVENT_G(interrupt_waits), &waiter->node);
     /* A wait that has no handle of its own would let the loop return at once,
      * and the scheduler would report a deadlock before the source fires */
-    cat_interrupt_poll_ref(cat_true);
+    cat_interrupt_poll_ref();
 }
 
 CAT_API void cat_interrupt_waiter_unregister(cat_interrupt_waiter_t *waiter)
@@ -279,7 +289,7 @@ CAT_API void cat_interrupt_waiter_unregister(cat_interrupt_waiter_t *waiter)
     }
     waiter->registered = cat_false;
     cat_queue_remove(&waiter->node);
-    cat_interrupt_poll_ref(cat_false);
+    cat_interrupt_poll_ref();
 }
 
 CAT_API cat_bool_t cat_interrupt_waiter_is_interrupted(const cat_interrupt_waiter_t *waiter)

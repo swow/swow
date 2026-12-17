@@ -444,11 +444,16 @@ if (PHP_SWOW != 'no') (function(){
     // libuv sources
     // platform-independent sources
     var UV_SOURCE_FILENAMES = [
+        'alloc.c',
+        'fs-common.c',
         'fs-poll.c',
         'idna.c',
         'inet.c',
+        'net-common.c',
         'random.c',
         'strscpy.c',
+        'strtok.c',
+        'thread-common.c',
         'threadpool.c',
         'timer.c',
         'uv-common.c',

@@ -20,7 +20,6 @@
 
 #include "cat_coroutine.h"
 #include "cat_event.h"
-#include "cat_interrupt.h"
 #include "cat_time.h"
 
 #include "cat_ref.h"
@@ -197,8 +196,6 @@ typedef struct cat_poll_one_s {
         uv_events_t events; // uv events, e.g UV_EVENT_READABLE, UV_EVENT_WRITABLE...
     } ret;
     cat_event_io_defer_task_t *done_task;
-    cat_interrupt_waiter_t interrupt;
-    cat_bool_t retry_on_interrupt;
 } cat_poll_one_t;
 
 static void cat_poll_one_close_callback(uv_handle_t *handle)
@@ -220,17 +217,6 @@ static void cat_poll_one_done_callback(cat_event_io_defer_task_t *task, cat_data
      * whether it exists here, but now we are using event_defer_task_close()
      * to cancel this callback, so schedule is always safe. */
     cat_coroutine_schedule(poll->u.coroutine, EVENT, "Poll one");
-}
-
-/* Runs in the poll phase. An io event of the same round has already deferred
- * the resume, and a repeated wake must not schedule it twice */
-static void cat_poll_one_interrupt_wake(cat_interrupt_waiter_t *waiter)
-{
-    cat_poll_one_t *poll = cat_container_of(waiter, cat_poll_one_t, interrupt);
-
-    if (poll->done_task == NULL) {
-        poll->done_task = cat_event_io_defer_task_create(cat_poll_one_done_callback, poll);
-    }
 }
 
 static void cat_poll_one_callback(uv_poll_t* handle, int status, uv_events_t events)
@@ -274,7 +260,7 @@ static cat_ret_t cat_poll_one_impl(cat_os_socket_t fd, cat_pollfd_events_t event
     CAT_POLL_CHECK_TIMEOUT(timeout);
     cat_poll_one_t *poll;
     cat_os_socket_t _fd = fd;
-    cat_bool_t interrupted;
+    cat_time_flags_t time_flags;
     cat_ret_t ret;
     int error;
 
@@ -321,55 +307,13 @@ static cat_ret_t cat_poll_one_impl(cat_os_socket_t fd, cat_pollfd_events_t event
     poll->ret.events = UV_EVENT_NONE;
     poll->u.coroutine = CAT_COROUTINE_G(current);
     poll->done_task = NULL;
-    poll->interrupt.wake = cat_poll_one_interrupt_wake;
-    poll->retry_on_interrupt = (flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) != 0;
+    time_flags = (flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) ?
+        CAT_TIME_FLAG_NONE : CAT_TIME_FLAG_INTERRUPTIBLE;
 
-    for (;;) {
-        CAT_TIME_WAIT_START() {
-            if (timeout == 0) {
-                /* No time is left, so an interruptible wait would only spin the
-                 * loop on a source that keeps firing. cat_time_delay(0) yields
-                 * for one round and collects what that round reports */
-                ret = cat_time_delay(0);
-                interrupted = cat_false;
-            } else {
-                cat_interrupt_waiter_register(&poll->interrupt);
-                ret = cat_time_delay_ex(timeout, CAT_TIME_FLAG_INTERRUPTIBLE);
-                interrupted = cat_interrupt_waiter_is_interrupted(&poll->interrupt);
-                cat_interrupt_waiter_unregister(&poll->interrupt);
-            }
-        } CAT_TIME_WAIT_END(timeout);
+    ret = cat_time_delay_ex(timeout, time_flags);
 
-        if (poll->done_task != NULL) {
-            cat_event_io_defer_task_close(poll->done_task);
-            /* a later wake would reuse the pointer and skip its own defer */
-            poll->done_task = NULL;
-        }
-
-        /* A wake that the timer did not cause is an interrupt, whether the wait
-         * reports it as a failed delay or as an early return. An expired timer
-         * wins over an interrupt of the same round, and that reports CAT_RET_OK */
-        if (!interrupted || ret == CAT_RET_OK) {
-            break;
-        }
-
-        /* A descriptor that reported an error keeps that result: libuv stops the
-         * handle of a descriptor that reported POLLERR, and a retry would then
-         * wait on a handle that never fires again */
-        if (poll->ret.status == CAT_ECANCELED) {
-            /* poll(2) reports the interrupt and leaves revents unset, so the
-             * events collected with it belong to the retry */
-            *revents = POLLNONE;
-            poll->ret.events = UV_EVENT_NONE;
-        } else {
-            break;
-        }
-
-        if (!poll->retry_on_interrupt) {
-            cat_update_last_error(CAT_EINTR, "Poll one interrupted");
-            ret = CAT_RET_ERROR;
-            break;
-        }
+    if (poll->done_task != NULL) {
+        cat_event_io_defer_task_close(poll->done_task);
     }
 
     uv_close(&poll->u.handle, cat_poll_one_close_callback);
@@ -415,12 +359,12 @@ static cat_ret_t cat_poll_one_impl(cat_os_socket_t fd, cat_pollfd_events_t event
             break;
         /* error */
         case CAT_RET_ERROR:
-            if (interrupted) {
-                /* the interrupt is the whole result, so its CAT_EINTR stays the
-                 * last error of this call */
-                break;
+            if (!(flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) &&
+                cat_get_last_error_code() == CAT_EINTR) {
+                cat_update_last_error(CAT_EINTR, "Poll one interrupted");
+            } else {
+                cat_update_last_error_with_previous("Poll wait failed");
             }
-            cat_update_last_error_with_previous("Poll wait failed");
             break;
         default:
             CAT_NEVER_HERE("Impossible");
@@ -471,8 +415,6 @@ typedef struct cat_poll_context_s {
     CAT_REF_FIELD;
     cat_coroutine_t *coroutine;
     cat_event_io_defer_task_t *done_task;
-    cat_interrupt_waiter_t interrupt;
-    cat_bool_t retry_on_interrupt;
 } cat_poll_context_t;
 
 typedef struct {
@@ -524,17 +466,6 @@ static void cat_poll_done_callback(cat_event_io_defer_task_t *task, cat_data_t *
      * if it is done here before, but now we are using event_io_defer_task_close()
      * to cancel this callback, so schedule is always safe. */
     cat_coroutine_schedule(context->coroutine, EVENT, "Poll");
-}
-
-/* Runs in the poll phase. An io event of the same round has already deferred
- * the resume, and a repeated wake must not schedule it twice */
-static void cat_poll_interrupt_wake(cat_interrupt_waiter_t *waiter)
-{
-    cat_poll_context_t *context = cat_container_of(waiter, cat_poll_context_t, interrupt);
-
-    if (context->done_task == NULL) {
-        context->done_task = cat_event_io_defer_task_create(cat_poll_done_callback, context);
-    }
 }
 
 static void cat_poll_callback(uv_poll_t* handle, int status, uv_events_t events)
@@ -607,8 +538,6 @@ static int cat_poll_impl(cat_pollfd_t *fds, cat_nfds_t nfds, cat_timeout_t timeo
     CAT_REF_INIT(context);
     context->coroutine = CAT_COROUTINE_G(current);
     context->done_task = NULL;
-    context->interrupt.wake = cat_poll_interrupt_wake;
-    context->retry_on_interrupt = (flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) != 0;
     for (; i < nfds; i++) {
         cat_pollfd_t *fd = &fds[i];
         cat_poll_t *poll = &polls[i];
@@ -672,58 +601,22 @@ static int cat_poll_impl(cat_pollfd_t *fds, cat_nfds_t nfds, cat_timeout_t timeo
         ret = CAT_RET_NONE;
         CAT_ASSERT(context->done_task == NULL);
     } else {
-        cat_bool_t interrupted = cat_false;
-        cat_nfds_t j;
+        cat_time_flags_t time_flags = (flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) ?
+            CAT_TIME_FLAG_NONE : CAT_TIME_FLAG_INTERRUPTIBLE;
 
         if (ready_now) {
             timeout = 0;
             CAT_POLL_CHECK_TIMEOUT(timeout);
         }
-        for (;;) {
-            CAT_TIME_WAIT_START() {
-                if (timeout == 0) {
-                    /* No time is left, so an interruptible wait would only spin
-                     * the loop on a source that keeps firing. One round still
-                     * collects what the registered descriptors report */
-                    ret = cat_time_delay(0);
-                    interrupted = cat_false;
-                } else {
-                    cat_interrupt_waiter_register(&context->interrupt);
-                    ret = cat_time_delay_ex(timeout, CAT_TIME_FLAG_INTERRUPTIBLE);
-                    interrupted = cat_interrupt_waiter_is_interrupted(&context->interrupt);
-                    cat_interrupt_waiter_unregister(&context->interrupt);
-                }
-            } CAT_TIME_WAIT_END(timeout);
-
-            if (context->done_task != NULL) {
-                cat_event_io_defer_task_close(context->done_task);
-                /* a later wake would reuse the pointer and skip its own defer */
-                context->done_task = NULL;
-            }
-
-            /* An expired timer wins over an interrupt of the same round */
-            if (!interrupted || ret != CAT_RET_ERROR) {
-                break;
-            }
-
-            /* poll(2) reports the interrupt and leaves revents unset, so the
-             * readiness collected with it belongs to a later round. A failure
-             * to register a descriptor is not a readiness and stays reported */
-            for (j = 0; j < nfds; j++) {
-                if (polls[j].ret.status == 0) {
-                    polls[j].ret.status = CAT_ECANCELED;
-                    polls[j].ret.events = UV_EVENT_NONE;
-                }
-            }
-
-            if (!context->retry_on_interrupt) {
-                cat_update_last_error(CAT_EINTR, "Poll interrupted");
-                n = CAT_RET_ERROR;
-                break;
-            }
+        ret = cat_time_delay_ex(timeout, time_flags);
+        if (context->done_task != NULL) {
+            cat_event_io_defer_task_close(context->done_task);
         }
         if (unlikely(ret == CAT_RET_ERROR)) {
-            if (!interrupted) {
+            if (!(flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) &&
+                cat_get_last_error_code() == CAT_EINTR) {
+                cat_update_last_error(CAT_EINTR, "Poll interrupted");
+            } else {
                 cat_update_last_error_with_previous("Poll wait failed");
             }
             n = CAT_RET_ERROR;
@@ -864,10 +757,24 @@ static int cat_select_impl(cat_os_socket_t max_fd, fd_set *readfds, fd_set *writ
     cat_nfds_t nfds = 0, ifds;
     int fd, ret;
 
-    if (unlikely((int) max_fd < 0)) {
+#ifdef CAT_OS_WIN
+    if (unlikely(max_fd > (cat_os_socket_t) INT_MAX)) {
         cat_update_last_error(CAT_EINVAL, "Select nfds is invalid");
         return -1;
     }
+#else
+    if (unlikely(max_fd < 0)) {
+        cat_update_last_error(CAT_EINVAL, "Select nfds is invalid");
+        return -1;
+    }
+    /* The fd_set macros index by descriptor here, so a larger count reads and
+     * writes past the caller's sets. The Windows set is an array of handles that
+     * FD_ISSET scans, and a socket value there is often above the set size */
+    if (unlikely(max_fd > (cat_os_socket_t) FD_SETSIZE)) {
+        cat_update_last_error(CAT_EINVAL, "Select nfds exceeds FD_SETSIZE");
+        return -1;
+    }
+#endif
     /* count nfds */
     for (fd = 0; fd < (int) max_fd; fd++) {
         if (SAFE_FD_ISSET((cat_os_socket_t) fd, readfds) ||
@@ -886,33 +793,24 @@ static int cat_select_impl(cat_os_socket_t max_fd, fd_set *readfds, fd_set *writ
              * nothing to wait for */
             return 0;
         }
-        for (;;) {
-            CAT_TIME_WAIT_START() {
-                if (timeout_ms == 0) {
-                    /* No time is left, so an interruptible wait would only spin
-                     * the loop on a source that keeps firing */
-                    delay_ret = cat_time_delay(0);
-                } else {
-                    delay_ret = cat_time_delay_ex(timeout_ms, CAT_TIME_FLAG_INTERRUPTIBLE);
-                }
-            } CAT_TIME_WAIT_END(timeout_ms);
+        cat_time_flags_t time_flags = (flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) ?
+            CAT_TIME_FLAG_NONE : CAT_TIME_FLAG_INTERRUPTIBLE;
 
-            if (delay_ret == CAT_RET_NONE) {
-                cat_update_last_error(CAT_ECANCELED, "Select wait has been canceled");
-                return -1;
-            }
-            if (delay_ret != CAT_RET_ERROR) {
-                return 0;
-            }
-            if (cat_get_last_error_code() != CAT_EINTR) {
-                cat_update_last_error_with_previous("Select wait failed");
-                return -1;
-            }
-            if (!(flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT)) {
-                cat_update_last_error(CAT_EINTR, "Select wait interrupted");
-                return -1;
-            }
+        delay_ret = cat_time_delay_ex(timeout_ms, time_flags);
+        if (delay_ret == CAT_RET_NONE) {
+            cat_update_last_error(CAT_ECANCELED, "Select wait has been canceled");
+            return -1;
         }
+        if (delay_ret != CAT_RET_ERROR) {
+            return 0;
+        }
+        if (!(flags & CAT_POLL_FLAG_RETRY_ON_INTERRUPT) &&
+            cat_get_last_error_code() == CAT_EINTR) {
+            cat_update_last_error(CAT_EINTR, "Select wait interrupted");
+        } else {
+            cat_update_last_error_with_previous("Select wait failed");
+        }
+        return -1;
     }
 
     /* malloc for poll fds */

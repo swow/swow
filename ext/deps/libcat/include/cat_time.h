@@ -56,8 +56,11 @@ typedef void (*cat_time_timeout_callback_t)(cat_time_timeout_t *timer, cat_data_
  */
 CAT_API cat_time_timeout_t *cat_time_timeout_init(cat_time_timeout_callback_t callback,
                                                   cat_data_t *data, cat_timeout_t after); CAT_INTERNAL
-/* Safe to call with NULL and safe to call twice through the same pointer. */
+/* Safe to call with NULL. A second call through the same pointer is only safe
+ * before the close callback runs in the same event-loop round */
 CAT_API void cat_time_timeout_close(cat_time_timeout_t *timer); CAT_INTERNAL
+/* Reference or unreference the timer handle on the event loop. */
+CAT_API void cat_time_timeout_set_ref(cat_time_timeout_t *timer, cat_bool_t refed); CAT_INTERNAL
 
 /*
  * cat_time_wait(), cat_time_delay() and cat_time_msleep() wait for the whole
@@ -68,6 +71,9 @@ typedef enum cat_time_flag_e {
     CAT_TIME_FLAG_NONE = 0,
     /* a signal ends the wait early; the caller sees CAT_EINTR or the remaining time */
     CAT_TIME_FLAG_INTERRUPTIBLE = 1 << 0,
+    /* the timer does not keep the loop alive, for a wait that has another way
+     * to be woken and must not hold the scheduler back */
+    CAT_TIME_FLAG_UNREFED = 1 << 1,
 } cat_time_flag_t;
 
 typedef int cat_time_flags_t;
@@ -79,15 +85,17 @@ CAT_API cat_bool_t cat_time_wait(cat_timeout_t timeout);
 CAT_API cat_bool_t cat_time_wait_ex(cat_timeout_t timeout, cat_time_flags_t flags);
 
 #define CAT_TIME_WAIT_START() do { \
-    cat_msec_t __time_cached = cat_time_msec_cached(); \
+    cat_msec_t __time_start = cat_time_msec(); \
 
 #define CAT_TIME_WAIT_END(timeout) \
-    if (timeout == CAT_TIMEOUT_FOREVER) { \
+    if ((timeout) < 0) { \
         break; \
     } \
-    timeout -= (cat_time_msec_cached() - __time_cached); \
-    if (unlikely(timeout < 0)) { \
-        timeout = 0; \
+    cat_msec_t __time_elapsed = cat_time_msec() - __time_start; \
+    if (unlikely(__time_elapsed >= (cat_msec_t) (timeout))) { \
+        (timeout) = 0; \
+    } else { \
+        (timeout) -= (cat_timeout_t) __time_elapsed; \
     } \
 } while (0)
 

@@ -165,9 +165,10 @@ static void cat_timer_wake(cat_interrupt_waiter_t *waiter)
     cat_coroutine_schedule(coroutine, TIME, "Timer interrupted");
 }
 
-static cat_timer_t *cat_timer_wait(cat_msec_t msec, cat_bool_t interruptible)
+static cat_timer_t *cat_timer_wait(cat_msec_t msec, cat_time_flags_t flags)
 {
     cat_timer_t *timer;
+    cat_bool_t interruptible = (flags & CAT_TIME_FLAG_INTERRUPTIBLE) != 0;
     cat_bool_t ret;
 
     timer = (cat_timer_t *) cat_malloc(sizeof(*timer));;
@@ -184,6 +185,11 @@ static cat_timer_t *cat_timer_wait(cat_msec_t msec, cat_bool_t interruptible)
      * idle gets a stale base and fires immediately */
     uv_update_time(&CAT_EVENT_G(loop));
     (void) uv_timer_start(&timer->timer, cat_timer_callback, msec, 0);
+    if (flags & CAT_TIME_FLAG_UNREFED) {
+        /* the waiter of this timer has another way to be woken, so the timer
+         * must not keep the loop alive on its own */
+        uv_unref((uv_handle_t *) &timer->timer);
+    }
 
     timer->coroutine = CAT_COROUTINE_G(current);
     timer->interrupted = cat_false;
@@ -305,7 +311,7 @@ static cat_always_inline cat_bool_t cat_time_wait_impl(cat_timeout_t timeout, ca
         }
         return cat_true;
     } else {
-        cat_timer_t *timer = cat_timer_wait(timeout, cat_time_is_interruptible(flags));
+        cat_timer_t *timer = cat_timer_wait(timeout, flags);
         if (unlikely(timer == NULL)) {
             return cat_false;
         }
@@ -350,7 +356,7 @@ static cat_always_inline cat_ret_t cat_time_delay_impl(cat_timeout_t timeout, ca
     } else if (timeout == 0) {
         return cat_time_delay_0();
     } else {
-        cat_timer_t *timer = cat_timer_wait(timeout, cat_time_is_interruptible(flags));
+        cat_timer_t *timer = cat_timer_wait(timeout, flags);
         if (unlikely(timer == NULL)) {
             return CAT_RET_ERROR;
         }
@@ -390,7 +396,7 @@ static cat_always_inline cat_msec_t cat_time_msleep_impl(cat_msec_t msec, cat_ti
     } else {
         cat_timer_t *timer;
 
-        timer = cat_timer_wait(msec, cat_time_is_interruptible(flags));
+        timer = cat_timer_wait(msec, flags);
 
         if (unlikely(timer == NULL)) {
             return msec;
@@ -424,7 +430,7 @@ CAT_API unsigned int cat_time_sleep(unsigned int seconds)
 {
     CAT_LOG_DEBUG(TIME, "time_sleep(%u) = " CAT_LOG_UNFINISHED_STR, seconds);
 
-    unsigned int ret = (unsigned int) cat_time_msleep_impl((cat_msec_t) (seconds * 1000), CAT_TIME_FLAG_NONE) / 1000;
+    unsigned int ret = (unsigned int) cat_time_msleep_impl(((cat_msec_t) seconds) * 1000, CAT_TIME_FLAG_NONE) / 1000;
 
     CAT_LOG_DEBUG(TIME, "time_sleep(%u) = %u" CAT_LOG_STRERRNO_FMT, seconds, ret,
         CAT_LOG_STRERRNO_C(ret == 0, cat_get_last_error_code()));
@@ -498,9 +504,18 @@ CAT_API cat_timeout_t cat_time_tv2to(const struct timeval *tv)
     if (tv == NULL) {
         timeout = CAT_TIMEOUT_FOREVER;
     } else {
-        timeout = (tv->tv_sec * 1000) + (tv->tv_usec / 1000);
-        if (unlikely(timeout < 0)) {
+        int64_t sec = (int64_t) tv->tv_sec;
+        int64_t usec_ms = (int64_t) tv->tv_usec / 1000;
+        int64_t max_sec = usec_ms >= 0 ? (INT64_MAX - usec_ms) / 1000 : INT64_MAX / 1000;
+        int64_t min_sec = usec_ms <= 0 ? (INT64_MIN - usec_ms) / 1000 : INT64_MIN / 1000;
+
+        if (unlikely(sec > max_sec)) {
+            timeout = INT64_MAX;
+        } else if (unlikely(sec < min_sec)) {
             timeout = CAT_TIMEOUT_FOREVER;
+        } else {
+            int64_t msec = sec * 1000 + usec_ms;
+            timeout = unlikely(msec < 0) ? CAT_TIMEOUT_FOREVER : (cat_timeout_t) msec;
         }
     }
 
@@ -572,5 +587,23 @@ CAT_API void cat_time_timeout_close(cat_time_timeout_t *timer)
     }
 
     timer->callback = NULL;
+    /* the header promises that a second close through the same pointer is
+     * harmless, and uv_close rejects a handle that is already closing */
+    if (uv_is_closing((uv_handle_t *) &timer->handle)) {
+        return;
+    }
     uv_close((uv_handle_t *) &timer->handle, cat_time_timeout_free);
+}
+
+CAT_API void cat_time_timeout_set_ref(cat_time_timeout_t *timer, cat_bool_t refed)
+{
+    if (timer == NULL || uv_is_closing((uv_handle_t *) &timer->handle)) {
+        return;
+    }
+
+    if (refed) {
+        uv_ref((uv_handle_t *) &timer->handle);
+    } else {
+        uv_unref((uv_handle_t *) &timer->handle);
+    }
 }

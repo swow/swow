@@ -29,18 +29,24 @@ CAT_API cat_sync_wait_group_t *cat_sync_wait_group_create(cat_sync_wait_group_t 
 
 CAT_API cat_bool_t cat_sync_wait_group_add(cat_sync_wait_group_t *wg, ssize_t delta)
 {
-    ssize_t count;
-
     if (unlikely(wg->coroutine != NULL)) {
         cat_update_last_error(CAT_EMISUSE, "WaitGroup add called concurrently with wait");
         return cat_false;
     }
-    count = wg->count + delta;
-    if (unlikely(count < 0)) {
-        cat_update_last_error(CAT_EMISUSE, "WaitGroup counter can not be negative");
-        return cat_false;
+    if (delta >= 0) {
+        if (unlikely((size_t) delta > (SIZE_MAX >> 1) - wg->count)) {
+            cat_update_last_error(CAT_EMISUSE, "WaitGroup counter overflow");
+            return cat_false;
+        }
+        wg->count += (size_t) delta;
+    } else {
+        size_t abs_delta = (size_t) 0 - (size_t) delta;
+        if (unlikely(abs_delta > wg->count)) {
+            cat_update_last_error(CAT_EMISUSE, "WaitGroup counter can not be negative");
+            return cat_false;
+        }
+        wg->count -= abs_delta;
     }
-    wg->count = count;
 
     return cat_true;
 }
@@ -72,15 +78,12 @@ CAT_API cat_bool_t cat_sync_wait_group_wait(cat_sync_wait_group_t *wg, cat_timeo
 
 CAT_API cat_bool_t cat_sync_wait_group_done(cat_sync_wait_group_t *wg)
 {
-    ssize_t count;
-
-    count = wg->count - 1;
-    if (unlikely(count < 0)) {
+    if (unlikely(wg->count == 0)) {
         cat_update_last_error(CAT_EMISUSE, "WaitGroup counter can not be negative");
         return cat_false;
     }
-    wg->count = count;
-    if (count == 0 && wg->coroutine != NULL) {
+    wg->count--;
+    if (wg->count == 0 && wg->coroutine != NULL) {
         cat_coroutine_schedule(wg->coroutine, SYNC, "WaitGroup");
     }
 

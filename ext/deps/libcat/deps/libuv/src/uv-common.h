@@ -151,7 +151,10 @@ enum {
 
   /* Only used by uv_process_t handles. */
   UV_HANDLE_ESRCH                       = 0x01000000,
-  UV_HANDLE_REAP                        = 0x10000000
+  UV_HANDLE_REAP                        = 0x10000000,
+
+  /* Only used by uv_fs_event_t handles. */
+  UV_HANDLE_FS_EVENT_WATCH_SUBTREE      = 0x01000000
 };
 
 static inline int uv__is_raw_tty_mode(uv_tty_mode_t m) {
@@ -176,13 +179,13 @@ int uv__read_start(uv_stream_t* stream,
                    uv_read_cb read_cb);
 
 int uv__tcp_bind(uv_tcp_t* tcp,
-                 const struct sockaddr* addr,
+                 const uv_sockaddr_t* addr,
                  unsigned int addrlen,
                  unsigned int flags);
 
 int uv__tcp_connect(uv_connect_t* req,
                    uv_tcp_t* handle,
-                   const struct sockaddr* addr,
+                   const uv_sockaddr_t* addr,
                    unsigned int addrlen,
                    uv_connect_cb cb);
 
@@ -192,12 +195,12 @@ int uv__udp_init_ex(uv_loop_t* loop,
                     int domain);
 
 int uv__udp_bind(uv_udp_t* handle,
-                 const struct sockaddr* addr,
+                 const uv_sockaddr_t* addr,
                  unsigned int  addrlen,
                  unsigned int flags);
 
 int uv__udp_connect(uv_udp_t* handle,
-                    const struct sockaddr* addr,
+                    const uv_sockaddr_t* addr,
                     unsigned int addrlen);
 
 int uv__udp_disconnect(uv_udp_t* handle);
@@ -208,21 +211,21 @@ int uv__udp_send(uv_udp_send_t* req,
                  uv_udp_t* handle,
                  const uv_buf_t bufs[],
                  unsigned int nbufs,
-                 const struct sockaddr* addr,
+                 const uv_sockaddr_t* addr,
                  unsigned int addrlen,
                  uv_udp_send_cb send_cb);
 
 int uv__udp_try_send(uv_udp_t* handle,
                      const uv_buf_t bufs[],
                      unsigned int nbufs,
-                     const struct sockaddr* addr,
+                     const uv_sockaddr_t* addr,
                      unsigned int addrlen);
 
 int uv__udp_try_send2(uv_udp_t* handle,
                       unsigned int count,
                       uv_buf_t* bufs[/*count*/],
                       unsigned int nbufs[/*count*/],
-                      struct sockaddr* addrs[/*count*/]);
+                      uv_sockaddr_t* addrs[/*count*/]);
 
 int uv__udp_recv_start(uv_udp_t* handle, uv_alloc_cb alloccb,
                        uv_udp_recv_cb recv_cb);
@@ -270,6 +273,9 @@ uv_dirent_type_t uv__fs_get_dirent_type(uv__dirent_t* dent);
 int uv__next_timeout(const uv_loop_t* loop);
 void uv__run_timers(uv_loop_t* loop);
 void uv__timer_close(uv_timer_t* handle);
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+void uv__timer_fork(uv_loop_t* loop);
+#endif
 
 void uv__process_title_cleanup(void);
 void uv__signal_cleanup(void);
@@ -462,10 +468,32 @@ struct uv__iou {
 };
 #endif  /* __linux__ */
 
+#ifdef HAVE_LIBCAT
+struct uv__fork_queue_s {
+  struct uv__queue* queue;
+  struct uv__fork_queue_s* prev;
+};
+#endif
+
 struct uv__loop_internal_fields_s {
   unsigned int flags;
   uv__loop_metrics_t loop_metrics;
   int current_timeout;
+#ifdef HAVE_LIBCAT
+  uint64_t fork_generation;
+  struct uv__fork_queue_s* async_io_queues;
+# ifndef _WIN32
+  struct uv__queue process_reaped_queue;
+  struct uv__fork_queue_s* timer_ready_queues;
+  struct uv__fork_queue_s* pending_io_queues;
+  struct uv__fork_queue_s* prepare_io_queues;
+  struct uv__fork_queue_s* check_io_queues;
+  struct uv__fork_queue_s* idle_io_queues;
+  struct uv__fork_queue_s* process_wait_queues;
+  struct uv__fork_queue_s* work_done_queues;
+  unsigned int work_in_flight;
+# endif
+#endif
 #ifdef __linux__
   struct uv__iou ctl;
   struct uv__iou iou;

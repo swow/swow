@@ -98,6 +98,13 @@ void uv__udp_finish_close(uv_udp_t* handle) {
 static void uv__udp_run_completed(uv_udp_t* handle) {
   uv_udp_send_t* req;
   struct uv__queue* q;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  uint64_t fork_generation;
+
+  lfields = uv__get_internal_fields(handle->loop);
+  fork_generation = lfields->fork_generation;
+#endif
 
   assert(!(handle->flags & UV_HANDLE_UDP_PROCESSING));
   handle->flags |= UV_HANDLE_UDP_PROCESSING;
@@ -126,6 +133,14 @@ static void uv__udp_run_completed(uv_udp_t* handle) {
       req->send_cb(req, 0);
     else
       req->send_cb(req, req->status);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation) {
+      if (!uv__queue_empty(&handle->write_completed_queue))
+        uv__io_feed(handle->loop, &handle->io_watcher);
+      handle->flags &= ~UV_HANDLE_UDP_PROCESSING;
+      return;
+    }
+#endif
   }
 
   if (uv__queue_empty(&handle->write_queue)) {
@@ -160,7 +175,7 @@ static int uv__udp_recvmsg_errqueue(uv_udp_t* handle,
 
       offender = SO_EE_OFFENDER(serr);
       handle->recv_cb(handle,
-                      UV__ERR(serr->ee_errno),
+                      UV__ERR((int) serr->ee_errno),
                       buf,
                       offender,
                       flags);
@@ -174,6 +189,13 @@ static int uv__udp_recvmsg_errqueue(uv_udp_t* handle,
 
 void uv__udp_io(uv_loop_t* loop, uv__io_t* w, unsigned int revents) {
   uv_udp_t* handle;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  uint64_t fork_generation;
+
+  lfields = uv__get_internal_fields(loop);
+  fork_generation = lfields->fork_generation;
+#endif
 
   handle = container_of(w, uv_udp_t, io_watcher);
   assert(handle->type == UV_UDP);
@@ -182,8 +204,13 @@ void uv__udp_io(uv_loop_t* loop, uv__io_t* w, unsigned int revents) {
   if (revents & POLLERR)
     revents |= POLLIN | POLLOUT;
 
-  if (revents & (POLLIN | POLLERR))
+  if (revents & (POLLIN | POLLERR)) {
     uv__udp_recvmsg(handle, 0);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      return;
+#endif
+  }
 
   /* Just Linux support for now. */
 #if defined(__linux__)
@@ -191,8 +218,13 @@ void uv__udp_io(uv_loop_t* loop, uv__io_t* w, unsigned int revents) {
    * uv_udp_recv_stop + uv_close) already cleared recv_cb in the same
    * revents iteration.  uv__udp_recvmsg asserts recv_cb != NULL, so
    * calling it with a NULL recv_cb would be wrong regardless of POLLERR. */
-  if ((revents & POLLERR) && uv__is_active(handle) && handle->recv_cb != NULL)
+  if ((revents & POLLERR) && uv__is_active(handle) && handle->recv_cb != NULL) {
     uv__udp_recvmsg(handle, MSG_ERRQUEUE);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      return;
+#endif
+  }
 #endif
 
   if (revents & POLLOUT && !uv__is_closing(handle)) {
@@ -213,6 +245,13 @@ static int uv__udp_recvmmsg(uv_udp_t* handle, uv_buf_t* buf, int flag) {
   size_t k;
 #if defined(__linux__)
   char control[ARRAY_SIZE(peers)][64];
+#endif
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  uint64_t fork_generation;
+
+  lfields = uv__get_internal_fields(handle->loop);
+  fork_generation = lfields->fork_generation;
 #endif
 
   /* prepare structures for recvmmsg */
@@ -270,6 +309,10 @@ static int uv__udp_recvmmsg(uv_udp_t* handle, uv_buf_t* buf, int flag) {
     if ((flag & MSG_ERRQUEUE) &&
         uv__udp_recvmsg_errqueue(handle, &msgs[k].msg_hdr, &chunk_buf,
                                  (const struct sockaddr*) &peers[k], flags)) {
+#ifdef HAVE_LIBCAT
+      if (lfields->fork_generation != fork_generation)
+        break;
+#endif
       continue;
     }
 #endif
@@ -280,6 +323,10 @@ static int uv__udp_recvmmsg(uv_udp_t* handle, uv_buf_t* buf, int flag) {
                         msgs[k].msg_hdr.msg_name :
                         NULL,
                     flags);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      break;
+#endif
   }
 
   /* one last callback so the original buffer is freed */
@@ -301,6 +348,13 @@ static void uv__udp_recvmsg(uv_udp_t* handle, int flag) {
   int count;
 #if defined(__linux__)
   char control[256];
+#endif
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  uint64_t fork_generation;
+
+  lfields = uv__get_internal_fields(handle->loop);
+  fork_generation = lfields->fork_generation;
 #endif
 
   assert(handle->recv_cb != NULL);
@@ -331,6 +385,10 @@ static void uv__udp_recvmsg(uv_udp_t* handle, int flag) {
         handle->recv_cb(handle, nread, &buf, NULL, 0);
         return;
       }
+#ifdef HAVE_LIBCAT
+      if (lfields->fork_generation != fork_generation)
+        return;
+#endif
       count -= nread;
       continue;
     }
@@ -360,6 +418,10 @@ static void uv__udp_recvmsg(uv_udp_t* handle, int flag) {
 #if defined(__linux__)
     if ((flag & MSG_ERRQUEUE) &&
         uv__udp_recvmsg_errqueue(handle, &h, &buf, (void*) &peer, flags)) {
+#ifdef HAVE_LIBCAT
+      if (lfields->fork_generation != fork_generation)
+        return;
+#endif
       count--;
       continue;
     }
@@ -371,6 +433,10 @@ static void uv__udp_recvmsg(uv_udp_t* handle, int flag) {
       handle->recv_cb(handle, 0, &buf, NULL, 0);
     else
       handle->recv_cb(handle, UV__ERR(errno), &buf, NULL, 0);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      return;
+#endif
     count--;
   }
   /* recv_cb callback may decide to pause or close the handle */
@@ -1427,11 +1493,14 @@ static int uv__udp_sendmsgv(int fd,
   (defined(__sun__) && defined(MSG_WAITFORONE)) || defined(__QNX__)
   if (count > 1) {
     for (i = 0; i < count; /*empty*/) {
+      unsigned int j, k, n;
       struct mmsghdr m[20];
-      unsigned int n;
 
-      for (n = 0; i < count && n < ARRAY_SIZE(m); i++, n++)
-        if ((r = uv__udp_prep_pkt(&m[n].msg_hdr, bufs[i], nbufs[i], addrs[i])))
+      n = count - i;
+      if (n > ARRAY_SIZE(m))
+        n = ARRAY_SIZE(m);
+      for (j = i, k = 0; k < n; j++, k++)
+        if ((r = uv__udp_prep_pkt(&m[k].msg_hdr, bufs[j], nbufs[j], addrs[j])))
           goto exit;
 
       do

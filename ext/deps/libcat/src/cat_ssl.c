@@ -215,8 +215,7 @@ CAT_API cat_ssl_context_t *cat_ssl_context_create(cat_ssl_method_t method, cat_s
 #ifdef SSL_MODE_NO_AUTO_CHAIN
     SSL_CTX_set_mode(ctx, SSL_MODE_NO_AUTO_CHAIN);
 #endif
-    /* set read_ahead/info_callback */
-    SSL_CTX_set_read_ahead(ctx, 1);
+    /* set info_callback */
     SSL_CTX_set_info_callback(ctx, cat_ssl_info_callback);
 
     /* init extra info */
@@ -511,10 +510,14 @@ CAT_API void cat_ssl_context_set_verify_depth(cat_ssl_context_t *context, int de
     SSL_CTX_set_verify_depth(context->ctx, depth);
 }
 
+/* The peer name and the fingerprints come from the caller's options, so they are
+ * checked even when chain validation is off. Returns 0 and sets the store error
+ * on a mismatch. */
+static int cat_ssl_check_peer_identity(cat_ssl_t *ssl, X509 *cert, X509_STORE_CTX *ctx);
+
 #ifdef CAT_OS_WIN
-static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void *data) /* {{{ */
+static int cat_ssl_win_cert_verify(X509_STORE_CTX *x509_store_ctx, cat_ssl_t *ssl) /* {{{ */
 {
-    (void) data;
     PCCERT_CONTEXT cert_ctx = NULL;
     PCCERT_CHAIN_CONTEXT cert_chain_ctx = NULL;
 #if CAT_SSL_VERSION_NUMBER < 0x10100000L
@@ -523,7 +526,6 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
     X509 *cert = X509_STORE_CTX_get0_cert(x509_store_ctx);
 #endif
     cat_ssl_connection_t *connection = X509_STORE_CTX_get_ex_data(x509_store_ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
-    cat_ssl_t *ssl = cat_ssl_get_from_connection(connection);
     cat_bool_t is_self_signed = 0;
 
     CAT_LOG_DEBUG(SSL, "SSL_cert_verify_callback(%p)", ssl);
@@ -541,7 +543,7 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
             }
 
             cat_update_last_error(CAT_ECERT, "Error encoding X509 certificate: %d: %s", err_code, ERR_error_string(err_code, err_buf));
-            X509_STORE_CTX_set_error(x509_store_ctx, SSL_R_CERTIFICATE_VERIFY_FAILED);
+            X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_UNSPECIFIED);
             return cat_false;
         }
 
@@ -550,7 +552,7 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
 
         if (cert_ctx == NULL) {
             cat_update_last_error_of_syscall("Error creating certificate context");
-            X509_STORE_CTX_set_error(x509_store_ctx, SSL_R_CERTIFICATE_VERIFY_FAILED);
+            X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_UNSPECIFIED);
             return cat_false;
         }
     }
@@ -574,7 +576,7 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
         if (!CertGetCertificateChain(NULL, cert_ctx, NULL, NULL, &chain_params, chain_flags, NULL, &cert_chain_ctx)) {
             cat_update_last_error_of_syscall("Error getting certificate chain");
             CertFreeCertificateContext(cert_ctx);
-            X509_STORE_CTX_set_error(x509_store_ctx, SSL_R_CERTIFICATE_VERIFY_FAILED);
+            X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_UNSPECIFIED);
             return cat_false;
         }
 
@@ -597,7 +599,7 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
                 CertFreeCertificateChain(cert_chain_ctx);
                 CertFreeCertificateContext(cert_ctx);
                 X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_CERT_CHAIN_TOO_LONG);
-                return cat_false;
+                goto _cert_error;
             }
         }
     }
@@ -608,7 +610,9 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
         CERT_CHAIN_POLICY_STATUS chain_policy_status = {sizeof(CERT_CHAIN_POLICY_STATUS)};
         BOOL verify_result;
 
-        ssl_policy_params.dwAuthType = (ssl->flags & CAT_SSL_FLAG_ACCEPT_STATE) ? AUTHTYPE_SERVER : AUTHTYPE_CLIENT;
+        /* an accepting socket talks to a client, so the peer role is the other
+         * side of the local one */
+        ssl_policy_params.dwAuthType = (ssl->flags & CAT_SSL_FLAG_ACCEPT_STATE) ? AUTHTYPE_CLIENT : AUTHTYPE_SERVER;
         /* we validate the name ourselves using the peer_name
            ctx option, so no need to use a server name here */
         ssl_policy_params.pwszServerName = NULL;
@@ -621,7 +625,7 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
 
         if (!verify_result) {
             cat_update_last_error_of_syscall("Error verifying certificate chain policy");
-            X509_STORE_CTX_set_error(x509_store_ctx, SSL_R_CERTIFICATE_VERIFY_FAILED);
+            X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_UNSPECIFIED);
             return cat_false;
         }
 
@@ -633,13 +637,53 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
                 CAT_LOG_DEBUG(SSL, "SSL connection use self-signed cert but we allowed");
                 X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT);
             } else {
-                X509_STORE_CTX_set_error(x509_store_ctx, SSL_R_CERTIFICATE_VERIFY_FAILED);
-                return cat_false;
+                X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_CERT_UNTRUSTED);
+                goto _cert_error;
             }
         }
     }
 
+    /* the chain is trusted here, the caller's name and fingerprints are not */
+    if (!cat_ssl_check_peer_identity(ssl, cert, x509_store_ctx)) {
+        goto _cert_error;
+    }
+
     return cat_true;
+
+_cert_error:
+    {
+        int err = X509_STORE_CTX_get_error(x509_store_ctx);
+        cat_update_last_error(CAT_ECERT, "SSL verify callback failed: (%d, %s)",
+            err, X509_verify_cert_error_string(err));
+        return cat_false;
+    }
+}
+
+static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void *data)
+{
+    cat_ssl_connection_t *connection;
+    cat_ssl_t *ssl;
+    int ret;
+
+    (void) data;
+
+    connection = X509_STORE_CTX_get_ex_data(x509_store_ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+    ssl = cat_ssl_get_from_connection(connection);
+
+    ret = cat_ssl_win_cert_verify(x509_store_ctx, ssl);
+
+    if (!ret) {
+        /* a rejected handshake must still expose the received leaf to the
+         * diagnostic callbacks */
+        if (ssl->failed_peer_certificate == NULL) {
+            X509 *peer = X509_STORE_CTX_get0_cert(x509_store_ctx);
+            if (peer != NULL) {
+                ssl->failed_peer_certificate = X509_dup(peer);
+            }
+        }
+    }
+
+    return ret;
 }
 
 CAT_API void cat_ssl_context_configure_cert_verify_callback(cat_ssl_context_t *context)
@@ -651,6 +695,49 @@ CAT_API void cat_ssl_context_configure_cert_verify_callback(cat_ssl_context_t *c
 
 static inline cat_bool_t _cat_ssl_check_host(X509 *cert, const char *name, size_t name_length,
     cat_ssl_check_host_flags_t flags);
+
+static int cat_ssl_check_peer_identity(cat_ssl_t *ssl, X509 *cert, X509_STORE_CTX *ctx)
+{
+    /* check peer name */
+    if (ssl->expected_peer_name != NULL &&
+        !_cat_ssl_check_host(cert, ssl->expected_peer_name, strlen(ssl->expected_peer_name),
+            ssl->peer_name_check_flags)
+    ) {
+        CAT_LOG_DEBUG(SSL, "SSL cert name mismatch, abort");
+        X509_STORE_CTX_set_error(ctx, X509_V_ERR_HOSTNAME_MISMATCH);
+        return 0;
+    }
+
+    /* check peer fingerprints */
+    if (ssl->peer_fingerprints != NULL) {
+        unsigned int fingerprint_length;
+        unsigned char fingerprint[EVP_MAX_MD_SIZE];
+        const EVP_MD *md;
+
+        for (int i = 0; ssl->peer_fingerprints[i].algorithm != NULL; i++) {
+            md = EVP_get_digestbyname(ssl->peer_fingerprints[i].algorithm);
+            if (md == NULL) {
+                /* this should never happen */
+                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+                return 0;
+            }
+            fingerprint_length = sizeof(fingerprint);
+            if (!X509_digest(cert, md, fingerprint, &fingerprint_length)) {
+                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+                return 0;
+            }
+            if (
+                CRYPTO_memcmp(fingerprint, ssl->peer_fingerprints[i].fingerprint, fingerprint_length) != 0
+            ) {
+                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+                return 0;
+            }
+        }
+    }
+
+    return 1;
+}
+
 static int cat_ssl_verify_callback(int preverify_ok, X509_STORE_CTX *ctx) /* {{{ */
 {
     /* conjure the stream & context to use */
@@ -706,45 +793,9 @@ static int cat_ssl_verify_callback(int preverify_ok, X509_STORE_CTX *ctx) /* {{{
         goto _out;
     }
 
-    /* check peer name */
-    if (ssl->expected_peer_name != NULL &&
-        !_cat_ssl_check_host(cert, ssl->expected_peer_name, strlen(ssl->expected_peer_name),
-            ssl->peer_name_check_flags)
-    ) {
-        CAT_LOG_DEBUG(SSL, "SSL cert name mismatch, abort");
-        X509_STORE_CTX_set_error(ctx, X509_V_ERR_HOSTNAME_MISMATCH);
+    if (!cat_ssl_check_peer_identity(ssl, cert, ctx)) {
         ret = 0;
         goto _out;
-    }
-
-    /* check peer fingerprints */
-    if (ssl->peer_fingerprints != NULL) {
-        unsigned int fingerprint_length;
-        unsigned char fingerprint[EVP_MAX_MD_SIZE];
-        const EVP_MD *md;
-
-        for (int i = 0; ssl->peer_fingerprints[i].algorithm != NULL; i++) {
-            md = EVP_get_digestbyname(ssl->peer_fingerprints[i].algorithm);
-            if (md == NULL) {
-                /* this should never happen */
-                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
-                ret = 0;
-                goto _out;
-            }
-            fingerprint_length = sizeof(fingerprint);
-            if (!X509_digest(cert, md, fingerprint, &fingerprint_length)) {
-                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
-                ret = 0;
-                goto _out;
-            }
-            if (
-                CRYPTO_memcmp(fingerprint, ssl->peer_fingerprints[i].fingerprint, fingerprint_length) != 0
-            ) {
-                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
-                ret = 0;
-                goto _out;
-            }
-        }
     }
 
 _out:
@@ -756,6 +807,7 @@ _out:
                 ssl->failed_peer_certificate = X509_dup(peer);
             }
         }
+        err = X509_STORE_CTX_get_error(ctx);
         cat_update_last_error(CAT_ECERT, "SSL verify callback failed: (%d, %s)", err, X509_verify_cert_error_string(err));
     }
     return ret;
@@ -999,6 +1051,16 @@ CAT_API cat_bool_t cat_ssl_set_owned_data(cat_ssl_t *ssl, void *data, cat_ssl_ow
     return cat_true;
 }
 
+static void cat_ssl_discard_encrypted_bytes(cat_ssl_t *ssl)
+{
+    char discard[1024];
+    while (BIO_ctrl_pending(ssl->nbio) != 0) {
+        if (BIO_read(ssl->nbio, discard, sizeof(discard)) <= 0) {
+            break;
+        }
+    }
+}
+
 CAT_API cat_bool_t cat_ssl_resume_renegotiation(cat_ssl_t *ssl, cat_bool_t allow)
 {
     if (!(ssl->flags & CAT_SSL_FLAG_RENEGOTIATION_PAUSED)) {
@@ -1007,6 +1069,7 @@ CAT_API cat_bool_t cat_ssl_resume_renegotiation(cat_ssl_t *ssl, cat_bool_t allow
     }
     ssl->flags &= ~CAT_SSL_FLAG_RENEGOTIATION_PAUSED;
     if (!allow) {
+        cat_ssl_discard_encrypted_bytes(ssl);
         cat_ssl_set_shutdown(ssl, CAT_SSL_SENT_SHUTDOWN | CAT_SSL_RECEIVED_SHUTDOWN);
     }
     return cat_true;
@@ -1028,6 +1091,7 @@ static cat_bool_t cat_ssl_notify_renegotiation(cat_ssl_t *ssl)
             }
             if (!ret) {
                 ssl->flags &= ~CAT_SSL_FLAG_RENEGOTIATION_PAUSED;
+                cat_ssl_discard_encrypted_bytes(ssl);
                 cat_ssl_set_shutdown(ssl, CAT_SSL_SENT_SHUTDOWN | CAT_SSL_RECEIVED_SHUTDOWN);
                 return cat_false;
             }
@@ -1068,7 +1132,7 @@ CAT_API cat_ssl_ret_t cat_ssl_handshake(cat_ssl_t *ssl)
 {
     cat_ssl_connection_t *connection = ssl->connection;
 
-    if (ssl->flags & CAT_SSL_FLAG_HANDSHAKE_OK) {
+    if ((ssl->flags & CAT_SSL_FLAG_HANDSHAKE_OK) && !SSL_in_init(connection)) {
         return CAT_SSL_RET_OK;
     }
 
@@ -1580,6 +1644,25 @@ CAT_API cat_bool_t cat_ssl_encrypt(
         size_t offset = 0;
 
         while (offset < current_vector->length) {
+            if (SSL_in_init(ssl->connection) && ssl->read_buffer.length != 0) {
+                size_t feed_offset = 0;
+                while (feed_offset < ssl->read_buffer.length) {
+                    size_t write_size = ssl->read_buffer.length - feed_offset;
+                    if (write_size > INT_MAX) {
+                        write_size = INT_MAX;
+                    }
+                    int n = cat_ssl_write_encrypted_bytes(ssl, ssl->read_buffer.value + feed_offset, write_size);
+                    if (n > 0) {
+                        feed_offset += (size_t) n;
+                    } else if (n == CAT_RET_NONE) {
+                        break;
+                    } else {
+                        cat_buffer_truncate_from(&ssl->read_buffer, feed_offset, SIZE_MAX);
+                        goto error_free;
+                    }
+                }
+                cat_buffer_truncate_from(&ssl->read_buffer, feed_offset, SIZE_MAX);
+            }
 
             cat_ssl_clear_error();
 
@@ -1619,6 +1702,11 @@ CAT_API cat_bool_t cat_ssl_encrypt(
                     // needs to get the encrypted data
                     /* fall through */
                 case SSL_ERROR_WANT_WRITE:
+                    if (error == SSL_ERROR_WANT_WRITE && SSL_in_init(ssl->connection)) {
+                        CAT_ASSERT(encrypted_total_length == 0);
+                        cat_update_last_error(CAT_EAGAIN, "SSL_write() needs to flush TLS handshake output");
+                        goto error_free;
+                    }
                     // ssl bio buffer is full, clear it
                     while (1) {
                         if (encrypted_total_length == encrypted_buffer_size) {
@@ -1662,19 +1750,24 @@ CAT_API cat_bool_t cat_ssl_encrypt(
                                 continue;
                             }
                             break;
-                        } else {
-                            // CAT_RET_ERROR when real error
-                            // CAT_RET_NONE when buffer is empty this should not happen
-                            CAT_ASSERT(n == CAT_RET_ERROR);
-                            cat_update_last_error_with_previous("BIO_read() error");
-                            goto error_free;
                         }
+                        if (n == CAT_RET_NONE) {
+                            /* the last record ended exactly at the buffer end, so
+                             * there is nothing left to read */
+                            break;
+                        }
+                        CAT_ASSERT(n == CAT_RET_ERROR);
+                        cat_update_last_error_with_previous("BIO_read() error");
+                        goto error_free;
                     }
                     break;
                 case SSL_ERROR_WANT_READ:
-                    // this may happen when re-negotiation is enabled
-                    // since we hardcoded to disable it, just error out
-                    /* fall through */
+                    CAT_ASSERT(encrypted_total_length == 0);
+                    if (ssl->read_buffer.length != 0 && BIO_ctrl_pending(ssl->nbio) == 0) {
+                        continue;
+                    }
+                    cat_update_last_error(CAT_EAGAIN, "SSL_write() needs more TLS handshake input");
+                    goto error_free;
                 default:
                     cat_ssl_update_last_error(CAT_ESSL, "SSL_write() error");
                     cat_ssl_unrecoverable_error(ssl);

@@ -78,6 +78,10 @@ extern char **environ;
 # include <grp.h>
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__)
+# include <sched.h>
+#endif
+
 #if defined(__MVS__)
 # include "zos-base.h"
 #endif
@@ -135,8 +139,17 @@ void uv__wait_children(uv_loop_t* loop) {
   struct uv__queue pending;
   struct uv__queue* q;
   struct uv__queue* h;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  struct uv__fork_queue_s fq;
+  uint64_t fork_generation;
 
+  lfields = uv__get_internal_fields(loop);
+  fork_generation = lfields->fork_generation;
+  uv__queue_move(&lfields->process_reaped_queue, &pending);
+#else
   uv__queue_init(&pending);
+#endif
 
   h = &loop->process_handles;
   q = uv__queue_head(h);
@@ -178,6 +191,34 @@ void uv__wait_children(uv_loop_t* loop) {
     uv__queue_insert_tail(&pending, &process->queue);
   }
 
+#ifdef HAVE_LIBCAT
+  fq.queue = &pending;
+  fq.prev = lfields->process_wait_queues;
+  lfields->process_wait_queues = &fq;
+  while (!uv__queue_empty(&pending)) {
+    q = uv__queue_head(&pending);
+    process = uv__queue_data(q, uv_process_t, queue);
+    uv__queue_remove(q);
+    uv__handle_stop(process);
+
+    if (process->exit_cb == NULL)
+      continue;
+
+    exit_status = 0;
+    if (WIFEXITED(process->status))
+      exit_status = WEXITSTATUS(process->status);
+
+    term_signal = 0;
+    if (WIFSIGNALED(process->status))
+      term_signal = WTERMSIG(process->status);
+
+    process->exit_cb(process, exit_status, term_signal);
+    if (lfields->fork_generation != fork_generation)
+      break;
+  }
+  if (lfields->process_wait_queues == &fq)
+    lfields->process_wait_queues = fq.prev;
+#else
   h = &pending;
   q = uv__queue_head(h);
   while (q != h) {
@@ -185,7 +226,6 @@ void uv__wait_children(uv_loop_t* loop) {
     q = uv__queue_next(q);
 
     uv__queue_remove(&process->queue);
-    uv__queue_init(&process->queue);
     uv__handle_stop(process);
 
     if (process->exit_cb == NULL)
@@ -202,6 +242,7 @@ void uv__wait_children(uv_loop_t* loop) {
     process->exit_cb(process, exit_status, term_signal);
   }
   assert(uv__queue_empty(&pending));
+#endif
 }
 
 /*
@@ -456,6 +497,10 @@ static void uv__process_child_init(const uv_process_options_t* options,
   if (sigprocmask(SIG_SETMASK, &signewset, NULL) != 0)
     abort();
 
+  /* glibc's execvp() can return -1 without setting errno when every PATH
+   * entry is >= PATH_MAX; seed errno so uv__write_errno() reports UV_ENOENT
+   * instead of 0 or a stale error. */
+  errno = ENOENT;
 #ifdef __MVS__
   execvpe(options->file, options->args, environ);
 #else
@@ -488,6 +533,14 @@ static void uv__spawn_init_can_use_setsid(void) {
 #endif
 
 
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__SANITIZE_THREAD__)
+static int uv__spawn_probe_clone_vm(void* arg) {
+  (void) arg;
+  posix_spawn_works = 1;
+  return 0;
+}
+#endif
+
 static void uv__spawn_init_posix_spawn(void) {
 #if defined(__OpenBSD__)
   /* Always use fork(). Its posix_spawn() works different from other
@@ -498,8 +551,18 @@ static void uv__spawn_init_posix_spawn(void) {
 #if !defined(__linux__) && !defined(_AIX) && !defined(__PASE__)
   posix_spawn_works = 1;
 #elif !defined(__ANDROID__)
+#if !defined(__SANITIZE_THREAD__)
+#if defined(__linux__)
+  /* Only used once (guarded by uv_once), while the parent is suspended. */
+  static long stack[2048];
+#endif
+  sigset_t signewset;
+  sigset_t sigoldset;
   pid_t pid;
+  pid_t r;
+  int options;
   int status;
+#endif
 #if defined(__GLIBC__) && !defined(__UCLIBC__)
   const char* version;
 
@@ -512,19 +575,48 @@ static void uv__spawn_init_posix_spawn(void) {
     return;
 #endif
 
+#if defined(__SANITIZE_THREAD__)
+  /* ThreadSanitizer treats clone() without CLONE_THREAD as fork() and
+   * corrupts the parent thread state when CLONE_VM is set. Skip the probe
+   * and use the ThreadSanitizer posix_spawn() interceptor */
+  posix_spawn_works = 1;
+#else
   /* Probe whether vfork()/clone(CLONE_VM) correctly shares the address space,
-   * i.e. a write by the child before _exit() is visible to the parent once it
-   * resumes.  On Linux vfork() is equivalent to
-   * clone(CLONE_VM|CLONE_VFORK|SIGCHLD). On QEMU and WSL1, CLONE_VM is broken,
-   * resulting in glibc errors if we try to use posix_spawn(). */
+   * i.e. a write by the child before it exits is visible to the parent once
+   * it resumes. On QEMU and WSL1, CLONE_VM is broken, resulting in glibc
+   * errors if we try to use posix_spawn().
+   *
+   * On Linux, use clone() with a termination signal of 0 rather than vfork(),
+   * so the probe does not raise a SIGCHLD that user code could observe, and
+   * reap it with __WCLONE.
+   *
+   * Block all signals in the child: it shares our memory and TLS, so a signal
+   * handler running there could corrupt our state or overflow its stack. */
   posix_spawn_works = 0;
+  sigfillset(&signewset);
+  if (pthread_sigmask(SIG_BLOCK, &signewset, &sigoldset) != 0)
+    abort();
+#if defined(__linux__)
+  pid = clone(uv__spawn_probe_clone_vm,
+              stack + ARRAY_SIZE(stack),
+              CLONE_VM | CLONE_VFORK,
+              NULL);
+  options = __WCLONE;
+#else
   pid = vfork();
   if (pid == 0) {
     posix_spawn_works = 1;
     _exit(0);
   }
+  options = 0;
+#endif
+  if (pthread_sigmask(SIG_SETMASK, &sigoldset, NULL) != 0)
+    abort();
   if (pid > 0)
-    waitpid(pid, &status, 0);
+    do
+      r = waitpid(pid, &status, options);
+    while (r == -1 && errno == EINTR);
+#endif
 #endif
 
   /* Try to locate all new functions at runtime.
@@ -797,7 +889,7 @@ static int uv__spawn_resolve_and_spawn(const uv_process_options_t* options,
   int seen_eacces;
 
   path = NULL;
-  err = -1;
+  err = ENOENT;
   seen_eacces = 0;
 
   /* Short circuit for erroneous case */
@@ -1198,16 +1290,20 @@ int uv_spawn(uv_loop_t* loop,
   if (pipes != pipes_storage)
     uv__free(pipes);
 
+#ifdef HAVE_LIBCAT
   /* exec failed, so there is no child to reap and the handle must not stay in the
    * loop handle queue: the caller is expected to close or free the handle, and a
    * handle that is still queued would be removed a second time when it is closed */
   if (exec_errorno != 0)
     uv__queue_remove(&process->handle_queue);
+#endif
 
   return exec_errorno;
 
 error:
+#ifdef HAVE_LIBCAT
   uv__queue_remove(&process->handle_queue);
+#endif
   if (pipes != NULL) {
     for (i = 0; i < stdio_count; i++) {
       if (i < options->stdio_count)

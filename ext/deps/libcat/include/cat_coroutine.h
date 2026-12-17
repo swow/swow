@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 #include "cat.h"
+#include "cat_atomic.h"
 #include "cat_queue.h"
 
 #define CAT_COROUTINE_MIN_STACK_SIZE            (256UL * 1024UL)
@@ -82,6 +83,8 @@ typedef uint64_t cat_coroutine_id_t;
     /* built-in runtime (8 ~ 15) */ \
     XX(SCHEDULING,  1 << 8) \
     XX(ACCEPT_DATA, 1 << 9) \
+    XX(RESUMER_FINISHED, 1 << 10) \
+    XX(SCHEDULER_CLOSING, 1 << 11) \
     /* for user (16 ~ 31) */ \
     XX(USR1,  1 << 16) XX(USR2,  1 << 17) XX(USR3,  1 << 18) XX(USR4,  1 << 19) \
     XX(USR5,  1 << 20) XX(USR6,  1 << 21) XX(USR7,  1 << 22) XX(USR8,  1 << 23) \
@@ -120,6 +123,17 @@ typedef cat_data_t *(*cat_coroutine_function_t)(cat_data_t *data);
 
 typedef struct cat_coroutine_s cat_coroutine_t;
 
+#define CAT_COROUTINE_WAKEUP_STATE_MAP(XX) \
+    XX(NONE,   0) \
+    XX(QUEUED, 1 << 0) \
+    XX(CLOSED, 1 << 1) \
+
+typedef enum cat_coroutine_wakeup_state_e {
+#define CAT_COROUTINE_WAKEUP_STATE_GEN(name, value) CAT_ENUM_GEN(CAT_COROUTINE_WAKEUP_STATE_, name, value)
+    CAT_COROUTINE_WAKEUP_STATE_MAP(CAT_COROUTINE_WAKEUP_STATE_GEN)
+#undef CAT_COROUTINE_WAKEUP_STATE_GEN
+} cat_coroutine_wakeup_state_t;
+
 struct cat_coroutine_s
 {
     union {
@@ -139,8 +153,8 @@ struct cat_coroutine_s
      * thread.
      */
     void *wakeup_target;
-    /* the queue of that thread, in its globals */
-    cat_queue_t *wakeup_queue;
+    /* state of wakeup_node above, guarded by wakeup_lock of the owning thread */
+    cat_atomic_uint32_t wakeup_state;
 
 
     cat_msec_t start_time;
@@ -349,6 +363,14 @@ CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine); CAT_INTERNAL
 /* Run the requests that other threads left for this thread. The event loop
  * calls this. */
 CAT_API void cat_coroutine_run_wakeups(void); CAT_INTERNAL
+/* A coroutine that parks without a handle of its own holds the wakeup handle
+ * open between these calls, so the loop can not report a deadlock. Across
+ * fork(), a coroutine that is still parked for another thread keeps that
+ * reference in the child */
+CAT_API void cat_coroutine_park_begin(void); CAT_INTERNAL
+CAT_API void cat_coroutine_park_end(void); CAT_INTERNAL
+/* Reinitialize wakeup_lock and re-arm wakeup_handle for queued wakes after fork */
+CAT_API void cat_coroutine_fork(void); CAT_INTERNAL
 CAT_API void cat_coroutine_notify_all(void); CAT_INTERNAL
 
 /* special */

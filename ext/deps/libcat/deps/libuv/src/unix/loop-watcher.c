@@ -22,6 +22,30 @@
 #include "uv.h"
 #include "internal.h"
 
+#ifdef HAVE_LIBCAT
+#define UV__LOOP_WATCHER_FORK_DECL()                                          \
+  uv__loop_internal_fields_t* lfields;                                        \
+  struct uv__fork_queue_s fq;                                                 \
+  uint64_t fork_generation;
+#define UV__LOOP_WATCHER_FORK_ENTER(loop, name, queue_ptr)                    \
+  lfields = uv__get_internal_fields(loop);                                    \
+  fork_generation = lfields->fork_generation;                                 \
+  fq.queue = (queue_ptr);                                                     \
+  fq.prev = lfields->name##_io_queues;                                        \
+  lfields->name##_io_queues = &fq;
+#define UV__LOOP_WATCHER_FORK_CHECK()                                         \
+  if (lfields->fork_generation != fork_generation)                            \
+    break;
+#define UV__LOOP_WATCHER_FORK_LEAVE(name)                                     \
+  if (lfields->name##_io_queues == &fq)                                       \
+    lfields->name##_io_queues = fq.prev;
+#else
+#define UV__LOOP_WATCHER_FORK_DECL()
+#define UV__LOOP_WATCHER_FORK_ENTER(loop, name, queue_ptr)
+#define UV__LOOP_WATCHER_FORK_CHECK()
+#define UV__LOOP_WATCHER_FORK_LEAVE(name)
+#endif
+
 #define UV_LOOP_WATCHER_DEFINE(name, type)                                    \
   int uv_##name##_init(uv_loop_t* loop, uv_##name##_t* handle) {              \
     uv__handle_init(loop, (uv_handle_t*)handle, UV_##type);                   \
@@ -49,14 +73,18 @@
     uv_##name##_t* h;                                                         \
     struct uv__queue queue;                                                   \
     struct uv__queue* q;                                                      \
+    UV__LOOP_WATCHER_FORK_DECL()                                              \
     uv__queue_move(&loop->name##_handles, &queue);                            \
+    UV__LOOP_WATCHER_FORK_ENTER(loop, name, &queue)                           \
     while (!uv__queue_empty(&queue)) {                                        \
       q = uv__queue_head(&queue);                                             \
       h = uv__queue_data(q, uv_##name##_t, queue);                            \
       uv__queue_remove(q);                                                    \
       uv__queue_insert_tail(&loop->name##_handles, q);                        \
       h->name##_cb(h);                                                        \
+      UV__LOOP_WATCHER_FORK_CHECK()                                           \
     }                                                                         \
+    UV__LOOP_WATCHER_FORK_LEAVE(name)                                         \
   }                                                                           \
                                                                               \
   void uv__##name##_close(uv_##name##_t* handle) {                            \

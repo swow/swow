@@ -594,6 +594,8 @@ mt_boundary_quoted_value:
                         p++;
                         state = mt_parameter_ows1_acceptable;
                         goto mt_parameter_ows1_acceptable;
+                    default:
+                        goto error;
                 }
             }
             goto next;
@@ -633,6 +635,8 @@ mt_boundary_quoted_value_unacceptable:
                     case '"':
                         state = mt_parameter_ows1;
                         goto mt_parameter_ows1;
+                    default:
+                        goto error;
                 }
             }
             goto next;

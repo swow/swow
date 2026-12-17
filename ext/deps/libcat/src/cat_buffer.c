@@ -248,15 +248,26 @@ CAT_API cat_bool_t cat_buffer_write(cat_buffer_t *buffer, size_t offset, const v
         return cat_false;
     }
     size_t new_length = offset + length;
+    const char *source = (const char *) ptr;
+    size_t source_offset = 0;
+    cat_bool_t source_inside = buffer->value != NULL &&
+        source >= buffer->value && source < buffer->value + buffer->size;
 
+    if (source_inside) {
+        source_offset = (size_t) (source - buffer->value);
+    }
     if (new_length > buffer->size) {
         if (unlikely(!cat_buffer_extend(buffer, new_length))) {
             return cat_false;
         }
+        if (source_inside) {
+            /* the growth may have moved the buffer, so the source moves with it */
+            source = buffer->value + source_offset;
+        }
     }
     if (likely(length > 0)) {
         // do not use memcpy, ptr maybe at the same scope with dest
-        memmove(buffer->value + offset, ptr, length);
+        memmove(buffer->value + offset, source, length);
         if (new_length > buffer->length) {
             cat_buffer__update(buffer, new_length);
         }
@@ -492,7 +503,7 @@ CAT_API cat_bool_t cat_buffer_append_vprintf(cat_buffer_t *buffer, const char *f
                   format, args) != n)) {
         return cat_false;
     }
-    buffer->length += length;
+    cat_buffer__update(buffer, buffer->length + length);
 
     return cat_true;
 }
@@ -512,7 +523,9 @@ CAT_API cat_bool_t cat_buffer_zero_terminate(cat_buffer_t *buffer)
     if (unlikely(!ret)) {
         return cat_false;
     }
-    buffer->length--;
+    /* the terminator is not part of the value, and the allocator sees the real
+     * length */
+    cat_buffer__update(buffer, buffer->length - 1);
     return cat_true;
 }
 

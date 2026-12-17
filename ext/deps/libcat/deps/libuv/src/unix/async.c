@@ -116,6 +116,11 @@ void uv__async_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
   struct uv__queue* q;
   uv_async_t* h;
   _Atomic int *pending;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  struct uv__fork_queue_s fq;
+  uint64_t fork_generation;
+#endif
 
   assert(w == &loop->async_io_watcher);
 
@@ -143,6 +148,13 @@ void uv__async_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
   }
 #endif /* !__linux__ */
 
+#ifdef HAVE_LIBCAT
+  lfields = uv__get_internal_fields(loop);
+  fork_generation = lfields->fork_generation;
+  fq.queue = &queue;
+  fq.prev = lfields->async_io_queues;
+  lfields->async_io_queues = &fq;
+#endif
   uv__queue_move(&loop->async_handles, &queue);
   while (!uv__queue_empty(&queue)) {
     q = uv__queue_head(&queue);
@@ -164,7 +176,15 @@ void uv__async_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
       continue;
 
     h->async_cb(h);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      break;
+#endif
   }
+#ifdef HAVE_LIBCAT
+  if (lfields->async_io_queues == &fq)
+    lfields->async_io_queues = fq.prev;
+#endif
 }
 
 
@@ -341,9 +361,25 @@ int uv__async_fork(uv_loop_t* loop) {
   struct uv__queue queue;
   struct uv__queue* q;
   uv_async_t* h;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  struct uv__fork_queue_s* fq;
+#endif
 
   if (loop->async_io_watcher.fd == -1) /* never started */
     return 0;
+
+#ifdef HAVE_LIBCAT
+  lfields = uv__get_internal_fields(loop);
+  for (fq = lfields->async_io_queues; fq != NULL; fq = fq->prev) {
+    while (!uv__queue_empty(fq->queue)) {
+      q = uv__queue_head(fq->queue);
+      uv__queue_remove(q);
+      uv__queue_insert_tail(&loop->async_handles, q);
+    }
+  }
+  lfields->async_io_queues = NULL;
+#endif
 
   uv__queue_move(&loop->async_handles, &queue);
   while (!uv__queue_empty(&queue)) {

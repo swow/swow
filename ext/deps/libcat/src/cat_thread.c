@@ -136,6 +136,7 @@ CAT_API cat_bool_t cat_thread_register(cat_thread_t *thread)
     if (unlikely(!cat_thread_wait_init(&thread->join))) {
         return cat_false;
     }
+    cat_atomic_uint32_init(&thread->joiners, 0);
     (void) cat_thread_state_add(&thread->state, CAT_THREAD_STATE_JOINABLE);
 
     return cat_thread_set_current(thread);
@@ -145,6 +146,11 @@ static cat_bool_t cat_thread_register_root(cat_thread_t *thread)
 {
     if (thread == NULL) {
         cat_update_last_error(CAT_EINVAL, "Thread object is null");
+        return cat_false;
+    }
+
+    if (unlikely(!cat_globals_available())) {
+        cat_update_last_error(CAT_EMISUSE, "The thread has no runtime");
         return cat_false;
     }
 
@@ -180,6 +186,7 @@ static cat_bool_t cat_thread_register_root(cat_thread_t *thread)
     if (unlikely(!cat_thread_wait_init(&thread->join))) {
         return cat_false;
     }
+    cat_atomic_uint32_init(&thread->joiners, 0);
     cat_atomic_uint32_store(&thread->state, CAT_THREAD_STATE_EXTERNAL | CAT_THREAD_STATE_JOINABLE);
     thread->parent = NULL;
     thread->id = uv_thread_self();
@@ -314,6 +321,7 @@ CAT_API cat_bool_t cat_thread_register_external(cat_thread_t *thread)
     if (unlikely(!cat_thread_wait_init(&thread->join))) {
         return cat_false;
     }
+    cat_atomic_uint32_init(&thread->joiners, 0);
     cat_atomic_uint32_store(&thread->state, CAT_THREAD_STATE_EXTERNAL | CAT_THREAD_STATE_JOINABLE);
     thread->parent = cat_thread_get_current_safe() != NULL ? cat_thread_get_current_safe()
                                                           : cat_thread_main;
@@ -497,6 +505,7 @@ CAT_API cat_bool_t cat_thread_create_ex(cat_thread_t *thread, cat_thread_routine
     thread->routine = routine;
     thread->data = data;
     thread->create_flags = options != NULL ? options->flags : 0;
+    cat_atomic_uint32_init(&thread->joiners, 0);
     cat_atomic_uint32_store(&thread->state, CAT_THREAD_STATE_JOINABLE);
 
     if (options != NULL && options->name != NULL) {
@@ -547,9 +556,15 @@ static cat_bool_t cat_thread_exited(const void *data)
     return (cat_atomic_uint32_load(&thread->state) & CAT_THREAD_STATE_EXITED) != 0;
 }
 
+/* High bit of thread->joiners: set atomically with the winner's leave after
+ * uv_thread_join() completes, blocking new joiners while the winner waits for
+ * active concurrent joiners to leave before destroying thread->join */
+#define CAT_THREAD_JOIN_REAPED (1U << 31)
+
 CAT_API cat_bool_t cat_thread_join(cat_thread_t *thread, cat_timeout_t timeout)
 {
     uint32_t state;
+    uint32_t joiners;
 
     if (unlikely(thread == NULL)) {
         cat_update_last_error(CAT_EINVAL, "Thread object is null");
@@ -562,20 +577,33 @@ CAT_API cat_bool_t cat_thread_join(cat_thread_t *thread, cat_timeout_t timeout)
         return cat_false;
     }
 
+    /* Joiners increment the count only before the thread is reaped, so no
+     * caller can enter after the queue is eligible for destruction. */
+    joiners = cat_atomic_uint32_load(&thread->joiners);
+    for (;;) {
+        if (unlikely(joiners & CAT_THREAD_JOIN_REAPED)) {
+            cat_update_last_error(CAT_EMISUSE, "The thread is not joinable");
+            return cat_false;
+        }
+        if (cat_atomic_uint32_compare_exchange_strong(&thread->joiners, &joiners, joiners + 1U)) {
+            break;
+        }
+    }
+
     state = cat_atomic_uint32_load(&thread->state);
 
     if (unlikely(!(state & CAT_THREAD_STATE_JOINABLE) || (state & CAT_THREAD_STATE_JOINED) ||
                  (state & CAT_THREAD_STATE_DETACHED))) {
         /* a detached thread finishes on its own, so there is no exit to take */
         cat_update_last_error(CAT_EMISUSE, "The thread is not joinable");
-        return cat_false;
+        goto _out;
     }
 
     /* the predicate is read under the lock of the queue, so an exit that lands
      * between the check and the park still wakes this caller */
     if (unlikely(!cat_thread_wait_park_until(&thread->join, timeout,
                                              cat_thread_exited, thread))) {
-        return cat_false;
+        goto _out;
     }
 
     /* Only one caller takes the exit, because the thread can be joined once. A
@@ -586,11 +614,11 @@ CAT_API cat_bool_t cat_thread_join(cat_thread_t *thread, cat_timeout_t timeout)
     for (;;) {
         if (unlikely(state & CAT_THREAD_STATE_JOINED)) {
             cat_update_last_error(CAT_EMISUSE, "The thread is already joined");
-            return cat_false;
+            goto _out;
         }
         if (unlikely(state & CAT_THREAD_STATE_DETACHED)) {
             cat_update_last_error(CAT_EMISUSE, "The thread is detached");
-            return cat_false;
+            goto _out;
         }
         if (cat_atomic_uint32_compare_exchange_strong(&thread->state, &state,
                                                       state | CAT_THREAD_STATE_JOINED)) {
@@ -600,10 +628,26 @@ CAT_API cat_bool_t cat_thread_join(cat_thread_t *thread, cat_timeout_t timeout)
 
     (void) uv_thread_join(&thread->id);
 
-    /* The thread is gone and no waiter is left, so the queue is free to destroy */
+    /* The worker has exited and will not touch thread->join again. Mark the
+     * thread reaped and wait for every active losing joiner to drop its count
+     * so the winner may free the thread object as soon as this call returns */
+    if (cat_atomic_uint32_fetch_add(&thread->joiners, CAT_THREAD_JOIN_REAPED - 1U) != 1U) {
+        while (cat_atomic_uint32_load(&thread->joiners) != CAT_THREAD_JOIN_REAPED) {
+            if (cat_coroutine_get_scheduler() != NULL) {
+                (void) cat_time_delay(0);
+            } else {
+                cat_sys_usleep(100);
+            }
+        }
+    }
     cat_thread_wait_destroy(&thread->join);
 
     return cat_true;
+
+_out:
+    (void) cat_atomic_uint32_fetch_sub(&thread->joiners, 1U);
+
+    return cat_false;
 }
 
 CAT_API cat_bool_t cat_thread_detach(cat_thread_t *thread)

@@ -169,8 +169,23 @@ void uv__run_timers(uv_loop_t* loop) {
   uv_timer_t* handle;
   struct uv__queue* queue_node;
   struct uv__queue ready_queue;
+#ifdef HAVE_LIBCAT
+  struct uv__queue deferred_queue;
+# ifndef _WIN32
+  uv__loop_internal_fields_t* lfields;
+  struct uv__fork_queue_s fq;
+  uint64_t fork_generation;
+# endif
+#endif
 
   uv__queue_init(&ready_queue);
+#ifdef HAVE_LIBCAT
+  uv__queue_init(&deferred_queue);
+# ifndef _WIN32
+  lfields = uv__get_internal_fields(loop);
+  fork_generation = lfields->fork_generation;
+# endif
+#endif
 
   for (;;) {
     heap_node = heap_min(timer_heap(loop));
@@ -183,24 +198,77 @@ void uv__run_timers(uv_loop_t* loop) {
 
 #ifdef HAVE_LIBCAT
     /* must be triggered in the next round */
-    if (handle->round == loop->round)
-      break;
+    if (handle->round == loop->round) {
+      heap_remove(timer_heap(loop),
+                  (struct heap_node*) &handle->node.heap,
+                  timer_less_than);
+      uv__queue_insert_tail(&deferred_queue, &handle->node.queue);
+      continue;
+    }
 #endif
 
     uv_timer_stop(handle);
     uv__queue_insert_tail(&ready_queue, &handle->node.queue);
   }
 
+#ifdef HAVE_LIBCAT
+  while (!uv__queue_empty(&deferred_queue)) {
+    queue_node = uv__queue_head(&deferred_queue);
+    uv__queue_remove(queue_node);
+    handle = container_of(queue_node, uv_timer_t, node.queue);
+    heap_insert(timer_heap(loop),
+                (struct heap_node*) &handle->node.heap,
+                timer_less_than);
+  }
+# ifndef _WIN32
+  fq.queue = &ready_queue;
+  fq.prev = lfields->timer_ready_queues;
+  lfields->timer_ready_queues = &fq;
+# endif
+#endif
+
   while (!uv__queue_empty(&ready_queue)) {
     queue_node = uv__queue_head(&ready_queue);
     uv__queue_remove(queue_node);
-    uv__queue_init(queue_node);
     handle = container_of(queue_node, uv_timer_t, node.queue);
 
     uv_timer_again(handle);
     handle->timer_cb(handle);
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+    if (lfields->fork_generation != fork_generation)
+      break;
+#endif
   }
+
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+  if (lfields->timer_ready_queues == &fq)
+    lfields->timer_ready_queues = fq.prev;
+#endif
 }
+
+
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+void uv__timer_fork(uv_loop_t* loop) {
+  uv__loop_internal_fields_t* lfields;
+  struct uv__fork_queue_s* fq;
+  struct uv__queue* queue_node;
+  uv_timer_t* handle;
+
+  lfields = uv__get_internal_fields(loop);
+  for (fq = lfields->timer_ready_queues; fq != NULL; fq = fq->prev) {
+    while (!uv__queue_empty(fq->queue)) {
+      queue_node = uv__queue_head(fq->queue);
+      uv__queue_remove(queue_node);
+      handle = container_of(queue_node, uv_timer_t, node.queue);
+      heap_insert(timer_heap(loop),
+                  (struct heap_node*) &handle->node.heap,
+                  timer_less_than);
+      uv__handle_start(handle);
+    }
+  }
+  lfields->timer_ready_queues = NULL;
+}
+#endif
 
 
 void uv__timer_close(uv_timer_t* handle) {

@@ -88,7 +88,11 @@ CAT_ATTRIBUTE_NO_TSAN static void cat_watchdog_loop(void* arg)
     while (1) {
         watchdog->last_switches = watchdog->globals->switches;
         uv_mutex_lock(&watchdog->mutex);
-        uv_cond_timedwait(&watchdog->cond, &watchdog->mutex, watchdog->quantum);
+        /* the stop sets the flag before it takes this mutex, so checking it here
+         * can not miss a signal that was sent while this thread was not waiting */
+        if (!cat_atomic_bool_load(&watchdog->stop)) {
+            uv_cond_timedwait(&watchdog->cond, &watchdog->mutex, watchdog->quantum);
+        }
         uv_mutex_unlock(&watchdog->mutex);
         if (cat_atomic_bool_load(&watchdog->stop)) {
             return;
@@ -123,8 +127,11 @@ CAT_API cat_bool_t cat_watchdog_module_shutdown(void)
 #ifndef CAT_OS_WIN
 static void cat_watch_dog_reset(void)
 {
-    // FIXME: it may cause memory leak, but it can make sure the watchdog runs properly.
-    CAT_WATCH_DOG_G(watchdog) = NULL;
+    /* the child can come from a thread that never took a runtime */
+    if (cat_globals_available()) {
+        // FIXME: it may cause memory leak, but it can make sure the watchdog runs properly.
+        CAT_WATCH_DOG_G(watchdog) = NULL;
+    }
 }
 #endif
 

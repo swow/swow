@@ -65,12 +65,24 @@ CAT_API cat_bool_t cat_thread_wait_is_parked(const cat_thread_wait_t *wait)
     return cat_atomic_int64_load(&((cat_thread_wait_t *) wait)->count) != 0;
 }
 
+struct cat_thread_wait_park_s {
+    cat_thread_wait_t *wait;
+    cat_thread_waiter_t waiter;
+    cat_time_timeout_t *timer;
+    /* the timeout fired */
+    cat_bool_t expired;
+};
+
 /* Take the first waiter out of the queue and mark it woken. The caller must hold
- * the lock. The node stays valid because its owner is still suspended. */
-static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait)
+ * the lock. Queue cross-thread targets before setting woken so the waiter cannot
+ * return and release its coroutine while the waker touches it */
+static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait, cat_bool_t *taken)
 {
     cat_thread_waiter_t *waiter;
+    cat_coroutine_t *coroutine;
+    cat_coroutine_t *current;
 
+    *taken = cat_false;
     if (cat_queue_empty(&wait->queue)) {
         return NULL;
     }
@@ -78,11 +90,19 @@ static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait)
     waiter = cat_queue_front_data(&wait->queue, cat_thread_waiter_t, node);
     cat_queue_remove(&waiter->node);
     waiter->linked = cat_false;
+    cat_atomic_int64_fetch_sub(&wait->count, 1);
 
-    /* Mark before the resume. The resumed waiter reads this mark. */
+    *taken = cat_true;
+    coroutine = waiter->coroutine;
+    current = cat_globals_available() ? cat_coroutine_get_current() : NULL;
+    if (current != NULL && coroutine->wakeup_target == current->wakeup_target) {
+        cat_atomic_bool_store(&waiter->woken, cat_true);
+        return coroutine;
+    }
+
+    cat_coroutine_wake(coroutine);
     cat_atomic_bool_store(&waiter->woken, cat_true);
-
-    return waiter->coroutine;
+    return NULL;
 }
 
 #define CAT_THREAD_WAIT_BATCH 32
@@ -90,32 +110,35 @@ static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait)
 static cat_bool_t cat_thread_wait_wake_n(cat_thread_wait_t *wait, cat_bool_t all)
 {
     cat_coroutine_t *woken[CAT_THREAD_WAIT_BATCH];
-    int count = 0;
+    int local_count = 0;
+    cat_bool_t any_taken = cat_false;
     int index;
 
     uv_mutex_lock(&wait->lock);
-    while (count < CAT_THREAD_WAIT_BATCH) {
-        cat_coroutine_t *coroutine = cat_thread_wait_take_first(wait);
+    while (local_count < CAT_THREAD_WAIT_BATCH) {
+        cat_bool_t taken;
+        cat_coroutine_t *coroutine = cat_thread_wait_take_first(wait, &taken);
 
-        if (coroutine == NULL) {
+        if (!taken) {
             break;
         }
-        woken[count++] = coroutine;
+        any_taken = cat_true;
+        if (coroutine != NULL) {
+            woken[local_count++] = coroutine;
+        }
         if (!all) {
             break;
         }
     }
     uv_mutex_unlock(&wait->lock);
 
-    if (count == 0) {
+    if (!any_taken) {
         return cat_false;
     }
 
-    cat_atomic_int64_fetch_sub(&wait->count, count);
-
-    /* Each resume runs the waiter, and the waiter takes this lock again. Resume
-     * only after the unlock. */
-    for (index = 0; index < count; index++) {
+    /* Each local resume runs the waiter, and the waiter takes this lock again.
+     * Resume local waiters only after the unlock */
+    for (index = 0; index < local_count; index++) {
         cat_coroutine_wake(woken[index]);
     }
 
@@ -138,12 +161,6 @@ CAT_API cat_bool_t cat_thread_wait_wake_all(cat_thread_wait_t *wait)
     return woken;
 }
 
-struct cat_thread_wait_park_s {
-    cat_thread_wait_t *wait;
-    cat_thread_waiter_t waiter;
-    cat_time_timeout_t *timer;
-};
-
 static void cat_thread_wait_timeout(cat_time_timeout_t *timer, cat_data_t *data)
 {
     struct cat_thread_wait_park_s *park = (struct cat_thread_wait_park_s *) data;
@@ -158,12 +175,13 @@ static void cat_thread_wait_timeout(cat_time_timeout_t *timer, cat_data_t *data)
         /* Nobody took this waiter, so the timeout is what ends its wait. */
         cat_queue_remove(&park->waiter.node);
         park->waiter.linked = cat_false;
+        cat_atomic_int64_fetch_sub(&park->wait->count, 1);
+        park->expired = cat_true;
         coroutine = park->waiter.coroutine;
     }
     uv_mutex_unlock(&park->wait->lock);
 
     if (coroutine != NULL) {
-        cat_atomic_int64_fetch_sub(&park->wait->count, 1);
         cat_coroutine_wake(coroutine);
     }
 }
@@ -174,6 +192,7 @@ static void cat_thread_wait_enqueue(struct cat_thread_wait_park_s *park, cat_cor
 {
     park->waiter.coroutine = coroutine;
     park->waiter.linked = cat_true;
+    park->expired = cat_false;
     cat_atomic_bool_store(&park->waiter.woken, cat_false);
     cat_queue_push_back(&park->wait->queue, &park->waiter.node);
     cat_atomic_int64_fetch_add(&park->wait->count, 1);
@@ -218,25 +237,26 @@ static cat_timeout_t cat_thread_wait_remaining(cat_timeout_t deadline)
 static cat_bool_t cat_thread_wait_suspend(struct cat_thread_wait_park_s *park, cat_timeout_t timeout)
 {
     cat_bool_t woken;
-    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+
+    /*
+     * A parked coroutine may be woken from another thread, and a loop with no
+     * other work would not poll for that wakeup. Holding the wakeup handle
+     * keeps the loop of this thread polling until the coroutine runs again,
+     * and park_end drops any queued wake left behind by a fast return or race
+     */
+    cat_coroutine_park_begin();
+
+    /* a waker can take the waiter before this call, and yielding afterwards
+     * would wait for a wakeup that already happened */
+    if (cat_atomic_bool_load(&park->waiter.woken)) {
+        cat_coroutine_park_end();
+        return cat_true;
+    }
 
     park->timer = cat_time_timeout_init(cat_thread_wait_timeout, park,
                                         cat_thread_wait_normalize(timeout));
 
-    /*
-     * A parked coroutine may be woken from another thread, and a loop with no
-     * other work would not poll for that wakeup. Holding this handle keeps the
-     * loop of this thread polling until the coroutine runs again.
-     */
-    if (handle != NULL && CAT_COROUTINE_G(parked)++ == 0) {
-        uv_ref((uv_handle_t *) handle);
-    }
-
     (void) cat_coroutine_yield(NULL, NULL);
-
-    if (handle != NULL && --CAT_COROUTINE_G(parked) == 0) {
-        uv_unref((uv_handle_t *) handle);
-    }
 
     cat_time_timeout_close(park->timer);
 
@@ -254,9 +274,13 @@ static cat_bool_t cat_thread_wait_suspend(struct cat_thread_wait_park_s *park, c
             cat_queue_remove(&park->waiter.node);
             park->waiter.linked = cat_false;
             cat_atomic_int64_fetch_sub(&park->wait->count, 1);
+        } else {
+            woken = cat_atomic_bool_load(&park->waiter.woken);
         }
         uv_mutex_unlock(&park->wait->lock);
     }
+
+    cat_coroutine_park_end();
 
     return woken;
 }
@@ -285,7 +309,11 @@ CAT_API cat_bool_t cat_thread_wait_park(cat_thread_wait_t *wait, cat_timeout_t t
     uv_mutex_unlock(&wait->lock);
 
     if (!cat_thread_wait_suspend(&park, timeout)) {
-        cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        if (park.expired) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        } else {
+            cat_update_last_error(CAT_ECANCELED, "Waiting for the object has been canceled");
+        }
         return cat_false;
     }
 
@@ -345,7 +373,11 @@ static int cat_thread_wait_wait_for(cat_thread_wait_t *wait, cat_timeout_t timeo
     uv_mutex_unlock(&wait->lock);
 
     if (!cat_thread_wait_suspend(&park, timeout)) {
-        cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        if (park.expired) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        } else {
+            cat_update_last_error(CAT_ECANCELED, "Waiting for the object has been canceled");
+        }
         return -1;
     }
 
@@ -429,7 +461,10 @@ static cat_bool_t cat_mutex_try_take(const void *data)
         return cat_false;
     }
 
-    cat_atomic_uint64_store(&mutex->owner, (uint64_t) (uintptr_t) uv_thread_self());
+    cat_atomic_uint64_store(&mutex->owner_thread, (uint64_t) (uintptr_t) uv_thread_self());
+    /* a bare thread has no runtime, and only a BLOCK waiter asks for the holder */
+    cat_atomic_uint64_store(&mutex->owner_coroutine,
+        (uint64_t) (uintptr_t) (cat_globals_available() ? cat_coroutine_get_current() : NULL));
 
     return cat_true;
 }
@@ -453,16 +488,17 @@ static cat_bool_t cat_sem_try_take(const void *data)
  * and is resumed by the caller, outside the lock. */
 static cat_coroutine_t *cat_thread_wait_publish(cat_thread_wait_t *wait)
 {
-    return cat_thread_wait_take_first(wait);
+    cat_bool_t taken;
+
+    return cat_thread_wait_take_first(wait, &taken);
 }
 
-static void cat_thread_wait_resume(cat_thread_wait_t *wait, cat_coroutine_t *coroutine)
+static void cat_thread_wait_resume(cat_coroutine_t *coroutine)
 {
     if (coroutine == NULL) {
         return;
     }
 
-    cat_atomic_int64_fetch_sub(&wait->count, 1);
     cat_coroutine_wake(coroutine);
 }
 
@@ -494,7 +530,7 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
 
     /* The caller must hold the mutex, and the owner is how that is known. A
      * trylock here would answer for the thread, not for the caller. */
-    if (cat_atomic_uint64_load(&mutex->owner) != (uint64_t) (uintptr_t) uv_thread_self()) {
+    if (cat_atomic_uint64_load(&mutex->owner_coroutine) != (uint64_t) (uintptr_t) current) {
         cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
         return cat_false;
     }
@@ -506,17 +542,21 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
      * mutex, so no signal can arrive between them and get lost. */
     uv_mutex_lock(&cond->wait.lock);
     cat_thread_wait_enqueue(&park, current);
-    cat_atomic_bool_store(&mutex->held, cat_false);
 
     /* The release has to wake a coroutine that waits for the mutex, the same way
-     * an unlock does. */
+     * an unlock does. Release the system lock before clearing held so a
+     * concurrent try_take cannot claim held while the system lock is still
+     * held and drop a wakeup when it rolls held back. */
     uv_mutex_lock(&mutex->wait.lock);
+    cat_atomic_uint64_store(&mutex->owner_thread, 0);
+    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
     uv_mutex_unlock(&mutex->lock);
+    cat_atomic_bool_store(&mutex->held, cat_false);
     waiting = cat_thread_wait_publish(&mutex->wait);
     uv_mutex_unlock(&mutex->wait.lock);
     uv_mutex_unlock(&cond->wait.lock);
 
-    cat_thread_wait_resume(&mutex->wait, waiting);
+    cat_thread_wait_resume(waiting);
 
     woken = cat_thread_wait_suspend(&park, timeout);
 
@@ -526,7 +566,11 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
     }
 
     if (!woken) {
-        cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the condition");
+        if (park.expired) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the condition");
+        } else {
+            cat_update_last_error(CAT_ECANCELED, "Waiting for the condition has been canceled");
+        }
         return cat_false;
     }
 
@@ -560,7 +604,8 @@ CAT_API cat_bool_t cat_mutex_init_ex(cat_mutex_t *mutex, cat_sync_wait_t wait)
     } while (0);
 
     cat_atomic_bool_init(&mutex->held, cat_false);
-    cat_atomic_uint64_init(&mutex->owner, 0);
+    cat_atomic_uint64_init(&mutex->owner_thread, 0);
+    cat_atomic_uint64_init(&mutex->owner_coroutine, 0);
     mutex->wait_mode = wait;
 
     if (unlikely(!cat_thread_wait_init(&mutex->wait))) {
@@ -665,22 +710,47 @@ CAT_API cat_bool_t cat_mutex_lock(cat_mutex_t *mutex, cat_timeout_t timeout)
 
 CAT_API cat_bool_t cat_mutex_unlock(cat_mutex_t *mutex)
 {
-    cat_bool_t held = cat_true;
     cat_coroutine_t *coroutine;
 
     /* Release the lock and wake a waiter while the queue lock is held. A waiter
      * cannot miss this release between its check and its wait. */
     uv_mutex_lock(&mutex->wait.lock);
 
+    /* A release by somebody else needs no compare and exchange to be caught: the
+     * holder is recorded on the take. A bare thread has no coroutine, so it is
+     * compared by thread. */
+    {
+        cat_bool_t owner;
+        if (mutex->wait_mode == CAT_SYNC_WAIT_BLOCK || !cat_globals_available()) {
+            owner = cat_atomic_uint64_load(&mutex->owner_thread) == (uint64_t) (uintptr_t) uv_thread_self();
+        } else {
+            owner = cat_atomic_uint64_load(&mutex->owner_coroutine) ==
+                (uint64_t) (uintptr_t) cat_coroutine_get_current();
+        }
+        if (unlikely(!owner)) {
+            uv_mutex_unlock(&mutex->wait.lock);
+            cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
+            return cat_false;
+        }
+    }
+
     /* A release with no holder is a mistake. Report it here, because the pthread
      * release accepts it and fails later at destroy. */
-    if (unlikely(!cat_atomic_bool_compare_exchange_strong(&mutex->held, &held, cat_false))) {
+    if (unlikely(!cat_atomic_bool_load(&mutex->held))) {
         uv_mutex_unlock(&mutex->wait.lock);
         cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
         return cat_false;
     }
 
+    /* the holder is released with the lock, so a later condition wait can not
+     * take this caller for the holder. Unlock the system lock before clearing
+     * held so a concurrent try_take cannot claim held while the system lock is
+     * still held and drop a wakeup when it rolls held back. */
+    cat_atomic_uint64_store(&mutex->owner_thread, 0);
+    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
+
     uv_mutex_unlock(&mutex->lock);
+    cat_atomic_bool_store(&mutex->held, cat_false);
 
     if (mutex->wait_mode == CAT_SYNC_WAIT_BLOCK) {
         uv_cond_signal(&mutex->wakeup);
@@ -691,7 +761,7 @@ CAT_API cat_bool_t cat_mutex_unlock(cat_mutex_t *mutex)
     coroutine = cat_thread_wait_publish(&mutex->wait);
     uv_mutex_unlock(&mutex->wait.lock);
 
-    cat_thread_wait_resume(&mutex->wait, coroutine);
+    cat_thread_wait_resume(coroutine);
 
     return cat_true;
 }
@@ -705,7 +775,7 @@ static cat_bool_t cat_cond_block_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_
     timeout = cat_thread_wait_normalize(timeout);
 
     /* The caller must hold the mutex, and the owner is how that is known. */
-    if (unlikely(cat_atomic_uint64_load(&mutex->owner) != (uint64_t) (uintptr_t) uv_thread_self())) {
+    if (unlikely(cat_atomic_uint64_load(&mutex->owner_thread) != (uint64_t) (uintptr_t) uv_thread_self())) {
         cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
         return cat_false;
     }
@@ -713,10 +783,14 @@ static cat_bool_t cat_cond_block_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_
     uv_mutex_lock(&cond->wait.lock);
 
     /* Release the mutex and wake a thread that waits for it as one step, so a
-     * release is not lost between the two. */
+     * release is not lost between the two. Release the system lock before
+     * clearing held so a concurrent try_take cannot roll held back after the
+     * signal. */
     uv_mutex_lock(&mutex->wait.lock);
-    cat_atomic_bool_store(&mutex->held, cat_false);
+    cat_atomic_uint64_store(&mutex->owner_thread, 0);
+    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
     uv_mutex_unlock(&mutex->lock);
+    cat_atomic_bool_store(&mutex->held, cat_false);
     uv_cond_signal(&mutex->wakeup);
     uv_mutex_unlock(&mutex->wait.lock);
 
@@ -823,7 +897,7 @@ CAT_API void cat_sem_release(cat_sem_t *sem, size_t count)
     coroutine = cat_thread_wait_publish(&sem->wait);
     uv_mutex_unlock(&sem->wait.lock);
 
-    cat_thread_wait_resume(&sem->wait, coroutine);
+    cat_thread_wait_resume(coroutine);
 
     /* Each count serves one coroutine, so no waiter beyond the count leaves. */
     for (index = 1; index < count; index++) {

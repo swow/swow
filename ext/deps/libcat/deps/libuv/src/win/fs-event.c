@@ -30,7 +30,16 @@
 #include "req-inl.h"
 
 
-const unsigned int uv_directory_watcher_buffer_size = 4096;
+/* 64 KB is the most ReadDirectoryChangesW accepts on a network share. */
+static const DWORD uv__fs_event_buffer_size = 4096;
+static const DWORD uv__fs_event_recursive_buffer_size = 64 * 1024;
+
+
+static DWORD uv__fs_event_get_buffer_size(uv_fs_event_t* handle) {
+  if (handle->flags & UV_HANDLE_FS_EVENT_WATCH_SUBTREE)
+    return uv__fs_event_recursive_buffer_size;
+  return uv__fs_event_buffer_size;
+}
 
 
 static void uv__fs_event_queue_readdirchanges(uv_loop_t* loop,
@@ -42,14 +51,13 @@ static void uv__fs_event_queue_readdirchanges(uv_loop_t* loop,
          sizeof(handle->req.u.io.overlapped));
   if (!ReadDirectoryChangesW(handle->dir_handle,
                              handle->buffer,
-                             uv_directory_watcher_buffer_size,
-                             (handle->flags & UV_FS_EVENT_RECURSIVE) ? TRUE : FALSE,
+                             uv__fs_event_get_buffer_size(handle),
+                             (handle->flags & UV_HANDLE_FS_EVENT_WATCH_SUBTREE) ? TRUE : FALSE,
                              FILE_NOTIFY_CHANGE_FILE_NAME      |
                                FILE_NOTIFY_CHANGE_DIR_NAME     |
                                FILE_NOTIFY_CHANGE_ATTRIBUTES   |
                                FILE_NOTIFY_CHANGE_SIZE         |
                                FILE_NOTIFY_CHANGE_LAST_WRITE   |
-                               FILE_NOTIFY_CHANGE_LAST_ACCESS  |
                                FILE_NOTIFY_CHANGE_CREATION     |
                                FILE_NOTIFY_CHANGE_SECURITY,
                              NULL,
@@ -352,8 +360,21 @@ short_path_done:
     goto error;
   }
 
+  /* A buffer kept from an earlier start may be the wrong size. */
+  if (handle->buffer &&
+      !(flags & UV_FS_EVENT_RECURSIVE) !=
+          !(handle->flags & UV_HANDLE_FS_EVENT_WATCH_SUBTREE)) {
+    uv__free(handle->buffer);
+    handle->buffer = NULL;
+  }
+
+  if (flags & UV_FS_EVENT_RECURSIVE)
+    handle->flags |= UV_HANDLE_FS_EVENT_WATCH_SUBTREE;
+  else
+    handle->flags &= ~UV_HANDLE_FS_EVENT_WATCH_SUBTREE;
+
   if (!handle->buffer) {
-    handle->buffer = (char*)uv__malloc(uv_directory_watcher_buffer_size);
+    handle->buffer = (char*)uv__malloc(uv__fs_event_get_buffer_size(handle));
   }
   if (!handle->buffer) {
     uv_fatal_error(ERROR_OUTOFMEMORY, "uv__malloc");
@@ -364,14 +385,13 @@ short_path_done:
 
   if (!ReadDirectoryChangesW(handle->dir_handle,
                              handle->buffer,
-                             uv_directory_watcher_buffer_size,
+                             uv__fs_event_get_buffer_size(handle),
                              (flags & UV_FS_EVENT_RECURSIVE) ? TRUE : FALSE,
                              FILE_NOTIFY_CHANGE_FILE_NAME      |
                                FILE_NOTIFY_CHANGE_DIR_NAME     |
                                FILE_NOTIFY_CHANGE_ATTRIBUTES   |
                                FILE_NOTIFY_CHANGE_SIZE         |
                                FILE_NOTIFY_CHANGE_LAST_WRITE   |
-                               FILE_NOTIFY_CHANGE_LAST_ACCESS  |
                                FILE_NOTIFY_CHANGE_CREATION     |
                                FILE_NOTIFY_CHANGE_SECURITY,
                              NULL,
@@ -659,7 +679,6 @@ void uv__process_fs_event_req(uv_loop_t* loop, uv_req_t* req,
      */
     FILE_STANDARD_INFO info;
     if (err == ERROR_ACCESS_DENIED &&
-        handle->dirw != NULL &&
         GetFileInformationByHandleEx(handle->dir_handle,
                                      FileStandardInfo,
                                      &info,
@@ -667,7 +686,14 @@ void uv__process_fs_event_req(uv_loop_t* loop, uv_req_t* req,
         info.Directory &&
         info.DeletePending) {
       dir_event_detected = 1;
-      uv__convert_utf16_to_utf8(handle->dirw, -1, &filename);
+      /*
+       * dirw is NULL for a file watch, in which case the watched name is the
+       * file, not the directory.
+       */
+      if (handle->dirw != NULL)
+        uv__convert_utf16_to_utf8(handle->dirw, -1, &filename);
+      else
+        uv__convert_utf16_to_utf8(handle->filew, -1, &filename);
       handle->cb(handle, filename, UV_RENAME, 0);
       uv__free(filename);
       filename = NULL;

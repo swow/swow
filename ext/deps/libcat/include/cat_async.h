@@ -47,8 +47,12 @@ CAT_API int cat_async_notify(cat_async_t *async);
 CAT_API cat_bool_t cat_async_wait_and_close(cat_async_t *async, cat_async_cleanup_callback cleanup, cat_timeout_t timeout);
 /* clean up callback will be called after async was notified, and async closed */
 CAT_API cat_bool_t cat_async_cleanup(cat_async_t *async, cat_async_cleanup_callback cleanup);
-/* async handle will be closed immediately, clean up callback will be called at the same time  */
+/* async handle will be closed immediately, clean up callback will be called at the same time;
+ * refuses with CAT_EINVAL if a coroutine is waiting or the handle is already closing */
 CAT_API cat_bool_t cat_async_close(cat_async_t *async, cat_async_cleanup_callback cleanup);
+/* Close the handle even after cat_async_cleanup() or a failed wait; the caller
+ * must make sure that no thread will call cat_async_notify() afterwards */
+CAT_API cat_bool_t cat_async_force_close(cat_async_t *async, cat_async_cleanup_callback cleanup); CAT_INTERNAL
 
 #ifdef __cplusplus
 }

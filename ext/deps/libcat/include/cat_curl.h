@@ -40,6 +40,14 @@ CAT_API CURLcode cat_curl_easy_perform(CURL *ch);
 CAT_API CURLcode cat_curl_easy_perform_ex(CURL *ch, CURLM *multi);
 
 CAT_API CURLM *cat_curl_multi_init(void);
+/*
+ * multi must come from cat_curl_multi_init().
+ *
+ * Unregistered handles report CURLM_BAD_HANDLE with CAT_EMISUSE without calling
+ * libcurl. The caller must still clean up each handle once while no other
+ * coroutine uses it, because a later cat_curl_multi_init() can reuse the freed
+ * address and the multi context tree is not synchronized.
+ */
 CAT_API CURLMcode cat_curl_multi_cleanup(CURLM *multi);
 CAT_API CURLMcode cat_curl_multi_perform(CURLM *multi, int *running_handles);
 CAT_API CURLMcode cat_curl_multi_wait(CURLM *multi, struct curl_waitfd *extra_fds, unsigned int extra_nfds, int timeout_ms, int *numfds);

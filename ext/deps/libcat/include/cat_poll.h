@@ -26,6 +26,7 @@ extern "C" {
 
 #ifdef CAT_OS_UNIX_LIKE
 #include <sys/types.h>
+#include <sys/select.h>
 #include <poll.h>
 #endif
 
@@ -74,7 +75,10 @@ typedef int cat_poll_flags_t;
  * @note: it does not always return ERROR when it was cancelled,
  * because poll() operation may be partially done.
  * @note: a signal reports ERROR with CAT_EINTR unless
- * CAT_POLL_FLAG_RETRY_ON_INTERRUPT is set. */
+ * CAT_POLL_FLAG_RETRY_ON_INTERRUPT is set.
+ * @note: this waits on the descriptor. An encrypted socket may already hold
+ * readable data that the descriptor does not report, so check
+ * cat_socket_has_buffered_data() before waiting on it. */
 CAT_API cat_ret_t cat_poll_one(cat_os_socket_t fd, cat_pollfd_events_t events, cat_pollfd_events_t *revents, cat_timeout_t timeout);
 CAT_API cat_ret_t cat_poll_one_ex(cat_os_socket_t fd, cat_pollfd_events_t events, cat_pollfd_events_t *revents, cat_timeout_t timeout, cat_poll_flags_t flags);
 

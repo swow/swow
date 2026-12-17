@@ -54,14 +54,113 @@ static uv_once_t uv__signal_global_init_guard = UV_ONCE_INIT;
 static struct uv__signal_tree_s uv__signal_tree =
     RB_INITIALIZER(uv__signal_tree);
 static int uv__signal_lock_pipefd[2] = { -1, -1 };
+#ifdef HAVE_LIBCAT
+static sigset_t uv__signal_atfork_sigmask;
+static sigset_t uv__signal_atfork_watched;
+static sigset_t uv__signal_pending_reset_set;
+static int uv__signal_atfork_max_signum;
+static int uv__signal_pending_max_signum;
+static int uv__signal_atfork_locked;
+#endif
 
 RB_GENERATE_STATIC(uv__signal_tree_s,
                    uv_signal_s, tree_entry,
                    uv__signal_compare)
 
 static void uv__signal_global_reinit(void);
+#ifdef HAVE_LIBCAT
+static void uv__signal_block_and_lock(sigset_t* saved_sigmask);
+static void uv__signal_unlock_and_unblock(sigset_t* saved_sigmask);
+
+static void uv__signal_atfork_prepare(void) {
+  sigset_t saved_sigmask;
+  uv_signal_t* handle;
+
+  if (uv__signal_lock_pipefd[0] == -1)
+    return;
+
+  uv__signal_block_and_lock(&saved_sigmask);
+  if (uv__signal_pending_max_signum > 0) {
+    uv__signal_atfork_watched = uv__signal_pending_reset_set;
+    uv__signal_atfork_max_signum = uv__signal_pending_max_signum;
+  } else {
+    if (sigemptyset(&uv__signal_atfork_watched))
+      abort();
+    uv__signal_atfork_max_signum = 0;
+  }
+  RB_FOREACH(handle, uv__signal_tree_s, &uv__signal_tree) {
+    if (handle->signum > 0) {
+      if (sigaddset(&uv__signal_atfork_watched, handle->signum))
+        abort();
+      if (handle->signum > uv__signal_atfork_max_signum)
+        uv__signal_atfork_max_signum = handle->signum;
+    }
+  }
+  uv__signal_atfork_sigmask = saved_sigmask;
+  uv__signal_atfork_locked = 1;
+}
+
+
+static void uv__signal_atfork_parent(void) {
+  sigset_t saved_sigmask;
+
+  if (!uv__signal_atfork_locked)
+    return;
+
+  saved_sigmask = uv__signal_atfork_sigmask;
+  uv__signal_atfork_locked = 0;
+  uv__signal_unlock_and_unblock(&saved_sigmask);
+}
+
+
+static void uv__signal_atfork_child(void) {
+  sigset_t saved_sigmask;
+  int locked;
+
+  locked = uv__signal_atfork_locked;
+  saved_sigmask = uv__signal_atfork_sigmask;
+  uv__signal_atfork_locked = 0;
+  /* Other threads do not survive fork, and Solaris and illumos unmap their
+   * stacks in the child. Clear the tree now and reinsert handles per loop in
+   * uv__signal_loop_fork.
+   */
+  RB_INIT(&uv__signal_tree);
+  if (locked) {
+    uv__signal_pending_reset_set = uv__signal_atfork_watched;
+    uv__signal_pending_max_signum = uv__signal_atfork_max_signum;
+  } else {
+    if (sigemptyset(&uv__signal_pending_reset_set))
+      abort();
+    uv__signal_pending_max_signum = 0;
+  }
+  uv__signal_global_reinit();
+  if (locked)
+    if (pthread_sigmask(SIG_SETMASK, &saved_sigmask, NULL))
+      abort();
+}
+#endif
+
 
 static void uv__signal_global_init(void) {
+#ifdef HAVE_LIBCAT
+  int register_atfork;
+
+  register_atfork = (uv__signal_lock_pipefd[0] == -1);
+  if (register_atfork) {
+    if (sigemptyset(&uv__signal_pending_reset_set))
+      abort();
+    uv__signal_pending_max_signum = 0;
+  }
+  uv__signal_global_reinit();
+  if (register_atfork)
+    /* pthread_atfork state is both persistent and cumulative, so register
+     * the handlers only once.
+     */
+    if (pthread_atfork(&uv__signal_atfork_prepare,
+                       &uv__signal_atfork_parent,
+                       &uv__signal_atfork_child))
+      abort();
+#else
   if (uv__signal_lock_pipefd[0] == -1)
     /* pthread_atfork can register before and after handlers, one
      * for each child. This only registers one for the child. That
@@ -73,6 +172,7 @@ static void uv__signal_global_init(void) {
       abort();
 
   uv__signal_global_reinit();
+#endif
 }
 
 
@@ -277,15 +377,92 @@ static int uv__signal_loop_once_init(uv_loop_t* loop) {
     uv__close(pipefd[1]);
     pipefd[0] = -1;
     pipefd[1] = -1;
+    return err;
   }
 
-  return err;
+  return 0;
 }
 
 
 int uv__signal_loop_fork(uv_loop_t* loop) {
   struct uv__queue* q;
+#ifdef HAVE_LIBCAT
+  int err;
 
+  if (loop->signal_pipefd[0] != -1) {
+    uv__io_stop(loop, &loop->signal_io_watcher, POLLIN);
+    uv__close(loop->signal_pipefd[0]);
+    uv__close(loop->signal_pipefd[1]);
+    loop->signal_pipefd[0] = -1;
+    loop->signal_pipefd[1] = -1;
+
+    uv__queue_foreach(q, &loop->handle_queue) {
+      uv_handle_t* handle = uv__queue_data(q, uv_handle_t, handle_queue);
+      uv_signal_t* sh;
+
+      if (handle->type != UV_SIGNAL)
+        continue;
+
+      sh = (uv_signal_t*) handle;
+      sh->caught_signals = 0;
+      sh->dispatched_signals = 0;
+    }
+
+    err = uv__signal_loop_once_init(loop);
+    if (err)
+      return err;
+  }
+
+  if (uv__signal_lock_pipefd[0] != -1) {
+    sigset_t saved_sigmask;
+    uv_signal_t* handle;
+    int last_signum;
+    int signum;
+
+    uv__signal_block_and_lock(&saved_sigmask);
+    uv__queue_foreach(q, &loop->handle_queue) {
+      uv_handle_t* h = uv__queue_data(q, uv_handle_t, handle_queue);
+      uv_signal_t* sh;
+
+      if (h->type != UV_SIGNAL)
+        continue;
+
+      sh = (uv_signal_t*) h;
+      if (sh->signum == 0 || uv__is_closing(sh))
+        continue;
+
+      if (RB_FIND(uv__signal_tree_s, &uv__signal_tree, sh) != sh) {
+        memset(&sh->tree_entry, 0, sizeof(sh->tree_entry));
+        RB_INSERT(uv__signal_tree_s, &uv__signal_tree, sh);
+      }
+    }
+
+    last_signum = 0;
+    RB_FOREACH(handle, uv__signal_tree_s, &uv__signal_tree) {
+      if (handle->signum == last_signum)
+        continue;
+
+      last_signum = handle->signum;
+      if (uv__signal_pending_max_signum > 0)
+        (void) sigdelset(&uv__signal_pending_reset_set, last_signum);
+      (void) uv__signal_register_handler(
+          last_signum,
+          (handle->flags & UV_SIGNAL_ONE_SHOT) != 0);
+    }
+
+    for (signum = 1; signum <= uv__signal_pending_max_signum; signum++) {
+      if (sigismember(&uv__signal_pending_reset_set, signum) == 1) {
+        (void) sigdelset(&uv__signal_pending_reset_set, signum);
+        if (uv__signal_first_handle(signum) == NULL)
+          uv__signal_unregister_handler(signum);
+      }
+    }
+    uv__signal_pending_max_signum = 0;
+    uv__signal_unlock_and_unblock(&saved_sigmask);
+  }
+
+  return 0;
+#else
   if (loop->signal_pipefd[0] == -1)
     return 0;
   uv__io_stop(loop, &loop->signal_io_watcher, POLLIN);
@@ -307,6 +484,7 @@ int uv__signal_loop_fork(uv_loop_t* loop) {
   }
 
   return uv__signal_loop_once_init(loop);
+#endif
 }
 
 
@@ -418,18 +596,22 @@ static int uv__signal_start(uv_signal_t* handle,
       uv__signal_unlock_and_unblock(&saved_sigmask);
       return err;
     }
+#ifdef HAVE_LIBCAT
+    if (uv__signal_pending_max_signum > 0)
+      (void) sigdelset(&uv__signal_pending_reset_set, signum);
+#endif
   }
 
   handle->signum = signum;
   if (oneshot)
     handle->flags |= UV_SIGNAL_ONE_SHOT;
 
+  handle->signal_cb = signal_cb;
+  uv__handle_start(handle);
+
   RB_INSERT(uv__signal_tree_s, &uv__signal_tree, handle);
 
   uv__signal_unlock_and_unblock(&saved_sigmask);
-
-  handle->signal_cb = signal_cb;
-  uv__handle_start(handle);
 
   return 0;
 }
@@ -441,6 +623,11 @@ void uv__signal_event(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
   char buf[sizeof(uv__signal_msg_t) * 32];
   size_t bytes, end, i;
   int r;
+#ifdef HAVE_LIBCAT
+  uint64_t fork_generation;
+
+  fork_generation = uv__get_internal_fields(loop)->fork_generation;
+#endif
 
   bytes = 0;
   end = 0;
@@ -479,6 +666,13 @@ void uv__signal_event(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
       if (msg->signum == handle->signum) {
         assert(!(handle->flags & UV_HANDLE_CLOSING));
         handle->signal_cb(handle, handle->signum);
+#ifdef HAVE_LIBCAT
+        if (uv__get_internal_fields(loop)->fork_generation != fork_generation) {
+          if (handle->flags & UV_SIGNAL_ONE_SHOT)
+            uv__signal_stop(handle);
+          return;
+        }
+#endif
       }
 
       handle->dispatched_signals++;
@@ -550,6 +744,15 @@ static void uv__signal_stop(uv_signal_t* handle) {
     return;
 
   uv__signal_block_and_lock(&saved_sigmask);
+
+#ifdef HAVE_LIBCAT
+  if (RB_FIND(uv__signal_tree_s, &uv__signal_tree, handle) != handle) {
+    uv__signal_unlock_and_unblock(&saved_sigmask);
+    handle->signum = 0;
+    uv__handle_stop(handle);
+    return;
+  }
+#endif
 
   removed_handle = RB_REMOVE(uv__signal_tree_s, &uv__signal_tree, handle);
   assert(removed_handle == handle);

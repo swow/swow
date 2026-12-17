@@ -780,6 +780,7 @@ int uv_crun(uv_loop_t* loop) {
     uv__idle_invoke(loop);
     uv__prepare_invoke(loop);
 
+    uv_update_time(loop);
     uv__poll(loop, uv_backend_timeout(loop));
 
     uv__metrics_inc_loop_count(loop);

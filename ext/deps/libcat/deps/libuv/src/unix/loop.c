@@ -40,6 +40,9 @@ int uv_loop_init(uv_loop_t* loop) {
   if (lfields == NULL)
     return UV_ENOMEM;
   loop->internal_fields = lfields;
+#ifdef HAVE_LIBCAT
+  uv__queue_init(&lfields->process_reaped_queue);
+#endif
 
   err = uv_mutex_init(&lfields->loop_metrics.lock);
   if (err)
@@ -135,10 +138,121 @@ fail_metrics_mutex_init:
 }
 
 
+#ifdef HAVE_LIBCAT
+static void uv__loop_restore_watcher_queues(
+    struct uv__fork_queue_s** active_queues,
+    struct uv__queue* handles) {
+  struct uv__fork_queue_s* fq;
+  struct uv__queue* q;
+
+  for (fq = *active_queues; fq != NULL; fq = fq->prev) {
+    while (!uv__queue_empty(fq->queue)) {
+      q = uv__queue_head(fq->queue);
+      uv__queue_remove(q);
+      uv__queue_insert_tail(handles, q);
+    }
+  }
+  *active_queues = NULL;
+}
+
+
+static void uv__loop_repair_and_restore_wq(uv_loop_t* loop,
+                                           uv__loop_internal_fields_t* lfields) {
+  struct uv__queue tail_wq;
+  struct uv__fork_queue_s* fq;
+  struct uv__queue* prev;
+  struct uv__queue* q;
+  unsigned int completed;
+  unsigned int vanished;
+
+  prev = &loop->wq;
+  for (q = loop->wq.next; q != &loop->wq; q = q->next) {
+    q->prev = prev;
+    prev = q;
+  }
+  loop->wq.prev = prev;
+
+  if (lfields->work_done_queues != NULL) {
+    uv__queue_move(&loop->wq, &tail_wq);
+    for (fq = lfields->work_done_queues; fq != NULL; fq = fq->prev) {
+      while (!uv__queue_empty(fq->queue)) {
+        q = uv__queue_head(fq->queue);
+        uv__queue_remove(q);
+        uv__queue_insert_tail(&loop->wq, q);
+      }
+    }
+    if (!uv__queue_empty(&tail_wq))
+      uv__queue_add(&loop->wq, &tail_wq);
+    lfields->work_done_queues = NULL;
+  }
+
+  completed = 0;
+  uv__queue_foreach(q, &loop->wq)
+    completed++;
+
+  assert(lfields->work_in_flight >= completed);
+  vanished = lfields->work_in_flight - completed;
+  if (vanished > 0) {
+    assert(loop->active_reqs.count >= vanished);
+    loop->active_reqs.count -= vanished;
+  }
+  lfields->work_in_flight = completed;
+}
+
+
+static void uv__loop_reinit_mutex(uv_mutex_t* mutex) {
+  if (uv_mutex_trylock(mutex) == 0) {
+    uv_mutex_unlock(mutex);
+    uv_mutex_destroy(mutex);
+  } else {
+    memset(mutex, 0, sizeof(*mutex));
+  }
+  if (uv_mutex_init(mutex))
+    abort();
+}
+
+
+static void uv__loop_reinit_rwlock(uv_rwlock_t* rwlock) {
+  if (uv_rwlock_trywrlock(rwlock) == 0) {
+    uv_rwlock_wrunlock(rwlock);
+    uv_rwlock_destroy(rwlock);
+  } else {
+    memset(rwlock, 0, sizeof(*rwlock));
+  }
+  if (uv_rwlock_init(rwlock))
+    abort();
+}
+#endif
+
+
 int uv_loop_fork(uv_loop_t* loop) {
   int err;
   unsigned int i;
   uv__io_t* w;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+
+  lfields = uv__get_internal_fields(loop);
+  lfields->fork_generation++;
+  loop->flags &= ~UV_LOOP_REAP_CHILDREN;
+
+  uv__loop_reinit_mutex(&loop->wq_mutex);
+  uv__loop_reinit_rwlock(&loop->cloexec_lock);
+  uv__loop_reinit_mutex(&lfields->loop_metrics.lock);
+
+  uv__timer_fork(loop);
+  uv__loop_restore_watcher_queues(&lfields->prepare_io_queues,
+                                  &loop->prepare_handles);
+  uv__loop_restore_watcher_queues(&lfields->check_io_queues,
+                                  &loop->check_handles);
+  uv__loop_restore_watcher_queues(&lfields->idle_io_queues,
+                                  &loop->idle_handles);
+  uv__loop_restore_watcher_queues(&lfields->pending_io_queues,
+                                  &loop->pending_queue);
+  uv__loop_restore_watcher_queues(&lfields->process_wait_queues,
+                                  &lfields->process_reaped_queue);
+  uv__loop_repair_and_restore_wq(loop, lfields);
+#endif
 
   err = uv__io_fork(loop);
   if (err)
@@ -147,6 +261,11 @@ int uv_loop_fork(uv_loop_t* loop) {
   err = uv__async_fork(loop);
   if (err)
     return err;
+
+#ifdef HAVE_LIBCAT
+  if (!uv__queue_empty(&loop->wq))
+    uv_async_send(&loop->wq_async);
+#endif
 
   err = uv__signal_loop_fork(loop);
   if (err)

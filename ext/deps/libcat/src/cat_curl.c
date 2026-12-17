@@ -34,13 +34,20 @@
 // CURLM_CALL_MULTI_PERFORM/CURLM_CALL_MULTI_SOCKET, deprecated since curl 7.20.0
 #define CAT_CURL_MULTI_CANCELLED ((CURLMcode)-1)
 
+enum {
+    CAT_CURL_MULTI_STATUS_TIMEDOUT = 1U << 0, // timed out or initializing
+    CAT_CURL_MULTI_STATUS_BUSY     = 1U << 1, // inside curl_multi_socket_action()
+    CAT_CURL_MULTI_STATUS_CLOSED   = 1U << 2,
+};
+
 typedef struct cat_curl_multi_context_s {
     RB_ENTRY(cat_curl_multi_context_s) tree_entry;
     CURLM *multi;
     uv_timer_t timer;
     cat_coroutine_t *waiter;
     cat_msec_t timeout_due_time;
-    cat_bool_t timedout; // timed out or initializing
+    uint32_t status;
+    uint32_t refs;
     cat_queue_t socket_contexts; // all sockets currently known by libcurl
     /* Sockets which have pending curl_events, a socket is linked here if and only if its curl_events != 0.
      * Why a separate queue instead of scanning socket_contexts:
@@ -140,10 +147,20 @@ extern char *cat_poll_uv_events_str(int events);
 
 /* multi backends */
 
-static cat_always_inline CURLMcode cat_curl_multi_socket_action(CURLM *multi, curl_socket_t sockfd, int action, int *running_handles)
+static cat_always_inline CURLMcode cat_curl_multi_socket_action(cat_curl_multi_context_t *context, curl_socket_t sockfd, int action, int *running_handles)
 {
+    CURLM *multi = context->multi;
     CAT_ASSERT(running_handles != NULL);
+    if (unlikely((context->status & CAT_CURL_MULTI_STATUS_BUSY) != 0)) {
+#ifdef CURLM_RECURSIVE_API_CALL
+        return CURLM_RECURSIVE_API_CALL;
+#else
+        return CURLM_INTERNAL_ERROR;
+#endif
+    }
+    context->status |= CAT_CURL_MULTI_STATUS_BUSY;
     CURLMcode mcode = curl_multi_socket_action(multi, sockfd, action, running_handles);
+    context->status &= ~CAT_CURL_MULTI_STATUS_BUSY;
     CAT_LOG_DEBUG_VA_WITH_LEVEL(CURL, 2, {
         if (sockfd == CURL_SOCKET_TIMEOUT) {
             CAT_LOG_DEBUG_D(CURL, "libcurl::curl_multi_socket_action(multi: %p, TIMEOUT, running_handles: %d) = %d (%s)",
@@ -353,7 +370,7 @@ static void cat_curl_multi_timeout_callback(uv_timer_t *timer)
         return;
     }
 
-    context->timedout = cat_true;
+    context->status |= CAT_CURL_MULTI_STATUS_TIMEDOUT;
     if (context->waiter != NULL) {
         cat_coroutine_schedule(context->waiter, CURL, "Timeout from CURL timeout callback");
     }
@@ -387,11 +404,19 @@ static cat_always_inline cat_curl_multi_context_t *cat_curl_multi_get_context(CU
     return RB_FIND(cat_curl_multi_context_tree_s, &CAT_CURL_G(multi_tree), &lookup);
 }
 
+static void cat_curl_multi_context_unref(cat_curl_multi_context_t *context)
+{
+    CAT_ASSERT(context->refs > 0);
+    if (--context->refs == 0) {
+        cat_free(context);
+    }
+}
+
 static void cat_curl_multi_context_close_callback(uv_handle_t *handle)
 {
     uv_timer_t *timer = (uv_timer_t *) handle;
     cat_curl_multi_context_t *context = cat_container_of(timer, cat_curl_multi_context_t, timer);
-    cat_free(context);
+    cat_curl_multi_context_unref(context);
 }
 
 static void cat_curl_multi_context_close(cat_curl_multi_context_t *context)
@@ -399,9 +424,12 @@ static void cat_curl_multi_context_close(cat_curl_multi_context_t *context)
     /* we assume that all resources should have been released in curl_multi_socket_function() before,
      * but when fatal error occurred and we called curl_multi_cleanup() without calling
      * curl_multi_remove_handle(), some will not be removed from context.  */
+    context->status |= CAT_CURL_MULTI_STATUS_CLOSED;
     RB_REMOVE(cat_curl_multi_context_tree_s, &CAT_CURL_G(multi_tree), context);
     if (context->waiter != NULL) {
-        cat_coroutine_schedule(context->waiter, CURL, "Multi context close");
+        cat_coroutine_t *waiter = context->waiter;
+        context->waiter = NULL;
+        cat_coroutine_schedule(waiter, CURL, "Multi context close");
     }
     uv_close((uv_handle_t *) &context->timer, cat_curl_multi_context_close_callback);
     // should be empty, but if user called curl_multi_wait() and the transfer is not finished,
@@ -411,15 +439,6 @@ static void cat_curl_multi_context_close(cat_curl_multi_context_t *context)
             (cat_curl_multi_socket_context_t *) cat_queue_front(&context->socket_contexts);
         cat_curl_multi_socket_context_close(socket_context);
     }
-}
-
-static void cat_curl_multi_close_context(CURLM *multi)
-{
-    cat_curl_multi_context_t *context;
-
-    context = cat_curl_multi_get_context(multi);
-    CAT_ASSERT(context != NULL);
-    cat_curl_multi_context_close(context);
 }
 
 static cat_curl_multi_context_t *cat_curl_multi_create_context(CURLM *multi)
@@ -437,7 +456,8 @@ static cat_curl_multi_context_t *cat_curl_multi_create_context(CURLM *multi)
 
     context->multi = multi;
     context->waiter = NULL;
-    context->timedout = cat_true;
+    context->status = CAT_CURL_MULTI_STATUS_TIMEDOUT;
+    context->refs = 1;
     cat_queue_init(&context->socket_contexts);
     cat_queue_init(&context->ready_socket_contexts);
     uv_timer_init(&CAT_EVENT_G(loop), &context->timer);
@@ -477,7 +497,7 @@ static CURLMcode cat_curl_multi_process_ready_sockets(cat_curl_multi_context_t *
         cat_queue_init(&socket_context->ready_node);
         socket_context->curl_events = 0;
         (*numfds)++;
-        mcode = cat_curl_multi_socket_action(context->multi, sockfd, curl_events, running_handles);
+        mcode = cat_curl_multi_socket_action(context, sockfd, curl_events, running_handles);
         if (unlikely(mcode != CURLM_OK)) {
             break;
         }
@@ -492,7 +512,6 @@ static CURLMcode cat_curl_multi_wait_impl(
 {
     CAT_ASSERT(running_handles != NULL);
     cat_curl_multi_context_t *context = cat_curl_multi_get_context(multi);
-    CAT_ASSERT(context != NULL);
     CURLMcode mcode;
     cat_timeout_t remaining = timeout_ms;
     cat_ret_t ret;
@@ -501,28 +520,52 @@ static CURLMcode cat_curl_multi_wait_impl(
         numfds = &_numfds;
     }
     *numfds = 0;
-
-    // kickstart wait
-    context->timedout = cat_false;
-    mcode = cat_curl_multi_socket_action(
-        multi, CURL_SOCKET_TIMEOUT, 0, running_handles
-    );
-    if (unlikely(mcode != CURLM_OK || *running_handles == 0)) {
-        // failed or this multi handle is already done
-        goto end;
+    if (unlikely(context == NULL)) {
+        /* the multi was cleaned up while a waiter still held it */
+        cat_update_last_error(CAT_EMISUSE, "The curl multi has no context");
+        return CURLM_BAD_HANDLE;
     }
-
-    if (context->waiter != NULL) {
-        // since 7.59.0
+    if (unlikely(context->waiter != NULL || (context->status & CAT_CURL_MULTI_STATUS_BUSY) != 0)) {
 #ifdef CURLM_RECURSIVE_API_CALL
         return CURLM_RECURSIVE_API_CALL;
 #else
         return CURLM_INTERNAL_ERROR;
 #endif
     }
+    context->refs++;
+
+    // kickstart wait
+    do {
+        context->status &= ~CAT_CURL_MULTI_STATUS_TIMEDOUT;
+        mcode = cat_curl_multi_socket_action(
+            context, CURL_SOCKET_TIMEOUT, 0, running_handles
+        );
+        if (unlikely((context->status & CAT_CURL_MULTI_STATUS_CLOSED) != 0)) {
+            mcode = CAT_CURL_MULTI_CANCELLED;
+            goto out;
+        }
+        if (unlikely(mcode != CURLM_OK || *running_handles == 0)) {
+            // failed or this multi handle is already done
+            goto end;
+        }
+
+        if (context->waiter != NULL) {
+            // since 7.59.0
+#ifdef CURLM_RECURSIVE_API_CALL
+            mcode = CURLM_RECURSIVE_API_CALL;
+#else
+            mcode = CURLM_INTERNAL_ERROR;
+#endif
+            goto out;
+        }
+    } while ((context->status & CAT_CURL_MULTI_STATUS_TIMEDOUT) != 0);
 
     // process remaining curl events
     mcode = cat_curl_multi_process_ready_sockets(context, numfds, running_handles);
+    if (unlikely((context->status & CAT_CURL_MULTI_STATUS_CLOSED) != 0)) {
+        mcode = CAT_CURL_MULTI_CANCELLED;
+        goto out;
+    }
     if (*numfds > 0) {
         // some (remaining) events is processed
         goto end;
@@ -547,6 +590,11 @@ static CURLMcode cat_curl_multi_wait_impl(
         ret = cat_time_delay(-1);
     }
     context->waiter = NULL;
+    if (unlikely((context->status & CAT_CURL_MULTI_STATUS_CLOSED) != 0)) {
+        cat_update_last_error(CAT_ECANCELED, "The curl multi has been closed");
+        mcode = CAT_CURL_MULTI_CANCELLED;
+        goto out;
+    }
     if (unlikely(ret == CAT_RET_ERROR)) {
         // CAT_RET_ERROR for wait encountered errors
         mcode = CURLM_INTERNAL_ERROR;
@@ -559,18 +607,26 @@ static CURLMcode cat_curl_multi_wait_impl(
     // else, CAT_RET_NONE for wait being interrupted, cancelled or events happened
     CAT_ASSERT(ret == CAT_RET_NONE);
 #endif
-    if (context->timedout) {
+    if ((context->status & CAT_CURL_MULTI_STATUS_TIMEDOUT) != 0) {
         // wait is interrupted with timer function
         // call socket_action and stop waiting
-        context->timedout = cat_false;
+        context->status &= ~CAT_CURL_MULTI_STATUS_TIMEDOUT;
         mcode = cat_curl_multi_socket_action(
-            multi, CURL_SOCKET_TIMEOUT, 0, running_handles
+            context, CURL_SOCKET_TIMEOUT, 0, running_handles
         );
+        if (unlikely((context->status & CAT_CURL_MULTI_STATUS_CLOSED) != 0)) {
+            mcode = CAT_CURL_MULTI_CANCELLED;
+            goto out;
+        }
         goto end;
     }
 
     // process events
     mcode = cat_curl_multi_process_ready_sockets(context, numfds, running_handles);
+    if (unlikely((context->status & CAT_CURL_MULTI_STATUS_CLOSED) != 0)) {
+        mcode = CAT_CURL_MULTI_CANCELLED;
+        goto out;
+    }
 
     if (*numfds == 0) {
         // no events happened, wait is interrupted, cancelled
@@ -587,6 +643,8 @@ end:
         (void) uv_poll_stop(&socket_context->poll);
     }
 
+out:
+    cat_curl_multi_context_unref(context);
     return mcode;
 }
 
@@ -704,12 +762,30 @@ CAT_API CURLM *cat_curl_multi_init(void)
 
 CAT_API CURLMcode cat_curl_multi_cleanup(CURLM *multi)
 {
+    cat_curl_multi_context_t *context;
     CURLMcode mcode;
 
+    /* Check our context tree before libcurl touches the handle pointer. Close
+     * the context after curl_multi_cleanup succeeds so callbacks during cleanup
+     * still see it, and a rejected recursive cleanup keeps the context alive */
+    context = cat_curl_multi_get_context(multi);
+    if (unlikely(context == NULL)) {
+        cat_update_last_error(CAT_EMISUSE, "The curl multi has no context");
+        return CURLM_BAD_HANDLE;
+    }
+    if (unlikely((context->status & CAT_CURL_MULTI_STATUS_BUSY) != 0)) {
+#ifdef CURLM_RECURSIVE_API_CALL
+        return CURLM_RECURSIVE_API_CALL;
+#else
+        return CURLM_INTERNAL_ERROR;
+#endif
+    }
+    context->status |= CAT_CURL_MULTI_STATUS_BUSY;
     mcode = curl_multi_cleanup(multi);
-    /* we do not know whether libcurl would do something during cleanup,
-     * so we close the context later */
-    cat_curl_multi_close_context(multi);
+    context->status &= ~CAT_CURL_MULTI_STATUS_BUSY;
+    if (likely(mcode == CURLM_OK)) {
+        cat_curl_multi_context_close(context);
+    }
 
     CAT_LOG_DEBUG(CURL, "curl_multi_cleanup(multi: %p) = %d (%s)", multi, mcode, curl_multi_strerror(mcode));
 

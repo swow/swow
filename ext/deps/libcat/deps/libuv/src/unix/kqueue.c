@@ -53,6 +53,14 @@
 #define EV_OOBAND  EV_FLAG1
 #endif
 
+/* EVFILT_VNODE watchers use EV_CLEAR so the kernel resets the accumulated
+ * fflags once they're retrieved but keeps the knote attached. Changes made
+ * while the callback runs are then reported on the next loop iteration,
+ * instead of being lost between the event and a one-shot re-arm.
+ */
+#define UV__VNODE_FFLAGS (NOTE_ATTRIB | NOTE_WRITE  | NOTE_RENAME             \
+                          | NOTE_DELETE | NOTE_EXTEND | NOTE_REVOKE)
+
 
 int uv__kqueue_init(uv_loop_t* loop) {
   int fd;
@@ -84,6 +92,12 @@ static _Atomic int uv__has_forked_with_cfrunloop;
 int uv__io_fork(uv_loop_t* loop) {
   int err;
   loop->backend_fd = -1;
+#ifdef HAVE_LIBCAT
+  if (loop->watchers != NULL) {
+    loop->watchers[loop->nwatchers] = NULL;
+    loop->watchers[loop->nwatchers + 1] = NULL;
+  }
+#endif
   err = uv__kqueue_init(loop);
   if (err)
     return err;
@@ -199,6 +213,9 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
   int i;
   int user_timeout;
   int reset_timeout;
+#ifdef HAVE_LIBCAT
+  uint64_t fork_generation;
+#endif
 
   if (loop->nfds == 0) {
     assert(uv__queue_empty(&loop->watcher_queue));
@@ -206,12 +223,14 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
   }
 
   lfields = uv__get_internal_fields(loop);
+#ifdef HAVE_LIBCAT
+  fork_generation = lfields->fork_generation;
+#endif
   nevents = 0;
 
   while (!uv__queue_empty(&loop->watcher_queue)) {
     q = uv__queue_head(&loop->watcher_queue);
     uv__queue_remove(q);
-    uv__queue_init(q);
 
     w = uv__queue_data(q, uv__io_t, watcher_queue);
     assert(w->pevents != 0);
@@ -225,9 +244,8 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
 
       if (UV__FS_EVENT == uv__io_cb_get(w)) {
         filter = EVFILT_VNODE;
-        fflags = NOTE_ATTRIB | NOTE_WRITE  | NOTE_RENAME
-               | NOTE_DELETE | NOTE_EXTEND | NOTE_REVOKE;
-        op = EV_ADD | EV_ONESHOT; /* Stop the event from firing repeatedly. */
+        fflags = UV__VNODE_FFLAGS;
+        op = EV_ADD | EV_CLEAR;
       }
 
       EV_SET(events + nevents, w->fd, filter, op, fflags, 0, 0);
@@ -373,6 +391,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
         assert(fd == w->fd);
         uv__metrics_update_idle_time(loop);
         uv__io_cb(loop, w, w->events);
+#ifdef HAVE_LIBCAT
+        if (lfields->fork_generation != fork_generation) {
+          loop->watchers[loop->nwatchers] = NULL;
+          loop->watchers[loop->nwatchers + 1] = NULL;
+          return;
+        }
+#endif
         nevents++;
         continue;
       }
@@ -383,6 +408,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
         assert(w->pevents == POLLIN);
         uv__metrics_update_idle_time(loop);
         uv__io_cb(loop, w, ev->fflags); /* XXX always uv__fs_event() */
+#ifdef HAVE_LIBCAT
+        if (lfields->fork_generation != fork_generation) {
+          loop->watchers[loop->nwatchers] = NULL;
+          loop->watchers[loop->nwatchers + 1] = NULL;
+          return;
+        }
+#endif
         nevents++;
         continue;
       }
@@ -432,6 +464,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
       } else {
         uv__metrics_update_idle_time(loop);
         uv__io_cb(loop, w, revents);
+#ifdef HAVE_LIBCAT
+        if (lfields->fork_generation != fork_generation) {
+          loop->watchers[loop->nwatchers] = NULL;
+          loop->watchers[loop->nwatchers + 1] = NULL;
+          return;
+        }
+#endif
       }
 
       nevents++;
@@ -440,6 +479,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
     if (loop->flags & UV_LOOP_REAP_CHILDREN) {
       loop->flags &= ~UV_LOOP_REAP_CHILDREN;
       uv__wait_children(loop);
+#ifdef HAVE_LIBCAT
+      if (lfields->fork_generation != fork_generation) {
+        loop->watchers[loop->nwatchers] = NULL;
+        loop->watchers[loop->nwatchers + 1] = NULL;
+        return;
+      }
+#endif
     }
 
     uv__metrics_inc_events(loop, nevents);
@@ -452,6 +498,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
     if (have_signals != 0) {
       uv__metrics_update_idle_time(loop);
       uv__signal_event(loop, &loop->signal_io_watcher, POLLIN);
+#ifdef HAVE_LIBCAT
+      if (lfields->fork_generation != fork_generation) {
+        loop->watchers[loop->nwatchers] = NULL;
+        loop->watchers[loop->nwatchers + 1] = NULL;
+        return;
+      }
+#endif
     }
 
     loop->watchers[loop->nwatchers] = NULL;
@@ -507,9 +560,20 @@ void uv__platform_invalidate_fd(uv_loop_t* loop, int fd) {
 }
 
 
+static int uv__fs_event_arm(uv_loop_t* loop, uv__io_t* w) {
+  struct kevent ev;
+
+  EV_SET(&ev, w->fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, UV__VNODE_FFLAGS, 0, 0);
+
+  if (kevent(loop->backend_fd, &ev, 1, NULL, 0, NULL))
+    return UV__ERR(errno);
+
+  return 0;
+}
+
+
 void uv__fs_event(uv_loop_t* loop, uv__io_t* w, unsigned int fflags) {
   uv_fs_event_t* handle;
-  struct kevent ev;
   int events;
   const char* path;
 #if defined(F_GETPATH)
@@ -554,18 +618,6 @@ void uv__fs_event(uv_loop_t* loop, uv__io_t* w, unsigned int fflags) {
   }
 #endif
   handle->cb(handle, path, events, 0);
-
-  if (handle->event_watcher.fd == -1)
-    return;
-
-  /* Watcher operates in one-shot mode, re-arm it. */
-  fflags = NOTE_ATTRIB | NOTE_WRITE  | NOTE_RENAME
-         | NOTE_DELETE | NOTE_EXTEND | NOTE_REVOKE;
-
-  EV_SET(&ev, w->fd, EVFILT_VNODE, EV_ADD | EV_ONESHOT, fflags, 0, 0);
-
-  if (kevent(loop->backend_fd, &ev, 1, NULL, 0, NULL))
-    abort();
 }
 
 
@@ -641,9 +693,24 @@ fallback:
                         fd,
                         POLLIN);
 
-  if (!r)
-    uv__handle_start(handle);
+  if (r == 0) {
+    /* Unlike EVFILT_READ, EVFILT_VNODE only reports changes made after the
+     * knote is attached, so arm it now instead of waiting for uv__io_poll()
+     * to do it; otherwise a change made before the next loop iteration is lost.
+     */
+    r = uv__fs_event_arm(handle->loop, &handle->event_watcher);
+    if (r == 0) {
+      handle->event_watcher.events = handle->event_watcher.pevents;
+      uv__handle_start(handle);
+      return 0;
+    }
+    uv__io_close(handle->loop, &handle->event_watcher);
+    uv__io_init(&handle->event_watcher, UV__NO_IO_CB, -1);
+  }
 
+  uv__close(fd);
+  uv__free(handle->path);
+  handle->path = NULL;
   return r;
 }
 

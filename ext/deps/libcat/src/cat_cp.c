@@ -250,8 +250,8 @@ CAT_API int cat_sys_select(cat_os_socket_t max_fd, fd_set *rfds, fd_set *wfds, f
     /* build an array of handles for non-sockets */
     for (i = 0; (uint32_t)i < max_fd; i++) {
         if (SAFE_FD_ISSET(i, rfds) || SAFE_FD_ISSET(i, wfds) || SAFE_FD_ISSET(i, efds)) {
-            handles[n_handles] = uv_get_osfhandle(i);
-            if (handles[n_handles] == INVALID_HANDLE_VALUE) {
+            HANDLE handle = uv_get_osfhandle(i);
+            if (handle == INVALID_HANDLE_VALUE) {
                 /* socket */
                 if (SAFE_FD_ISSET(i, rfds)) {
                     FD_SET((uint32_t)i, &sock_read);
@@ -266,6 +266,17 @@ CAT_API int cat_sys_select(cat_os_socket_t max_fd, fd_set *rfds, fd_set *wfds, f
                     sock_max_fd = i;
                 }
             } else {
+                if (unlikely(n_handles >= MAXIMUM_WAIT_OBJECTS)) {
+                    /* The wait takes a fixed array. The descriptor number itself is
+                     * not the limit, because a socket value is often far above the
+                     * set size */
+#if defined(_DEBUG) && (defined(_MSC_VER) || defined(__MINGW64_VERSION_MAJOR))
+                    (void) _CrtSetReportHook(old_hook);
+#endif /* _DEBUG && _MSC_VER */
+                    cat_set_sys_errno(WSAEINVAL);
+                    return -1;
+                }
+                handles[n_handles] = handle;
                 handle_slot_to_fd[n_handles] = i;
                 n_handles++;
             }

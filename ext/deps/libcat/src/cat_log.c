@@ -25,6 +25,17 @@
 #include "cat_buffer.h"
 #include "cat_coroutine.h" /* for coroutine id (TODO: need to decouple it?) */
 
+/* only the thread-local globals mode defines _CAT_THREAD_LOCAL */
+#if !defined(_CAT_THREAD_LOCAL)
+# if defined(CAT_OS_WIN) && defined(_MSC_VER)
+#  define CAT_LOG_THREAD_LOCAL __declspec(thread)
+# else
+#  define CAT_LOG_THREAD_LOCAL __thread
+# endif
+#else
+# define CAT_LOG_THREAD_LOCAL _CAT_THREAD_LOCAL
+#endif
+
 CAT_API cat_log_t cat_log_function;
 
 static cat_always_inline const char *cat_log_type_dispatch(cat_log_type_t type, FILE **output_ptr)
@@ -104,10 +115,18 @@ static void cat_log_buffer_append_timestamps(cat_buffer_t *buffer, unsigned int 
     }
     if (!relative) {
         struct timespec ts;
+        struct tm tm_buf;
         cat_clock_gettime_realtime(&ts);
         time_t local = ts.tv_sec;
-        struct tm *tm = localtime(&local);
+#ifdef CAT_OS_WIN
+        struct tm *tm = localtime_s(&tm_buf, &local) == 0 ? &tm_buf : NULL;
+#else
+        struct tm *tm = localtime_r(&local, &tm_buf);
+#endif
         size_t t_length;
+        if (unlikely(tm == NULL)) {
+            return;
+        }
         t_length = strftime(
             buffer->value + buffer->length,
             buffer->size - buffer->length,
@@ -130,7 +149,7 @@ static void cat_log_buffer_append_timestamps(cat_buffer_t *buffer, unsigned int 
     } else {
         struct timespec ts;
         cat_clock_gettime_monotonic(&ts);
-        static struct timespec ots;
+        static CAT_LOG_THREAD_LOCAL struct timespec ots;
         if (ots.tv_sec == 0) {
             ots = ts;
         }

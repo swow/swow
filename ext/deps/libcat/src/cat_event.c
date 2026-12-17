@@ -297,6 +297,7 @@ CAT_API void cat_event_fork(void)
     if (error != 0) {
         CAT_CORE_ERROR_WITH_REASON(EVENT, error, "Event loop fork failed");
     }
+    cat_coroutine_fork();
 #else
     CAT_ERROR(EVENT, "Function fork() is disabled for internal reasons when using thread-context");
 #endif

@@ -23,6 +23,7 @@
  * API is the same on every platform. */
 #ifdef CAT_OS_UNIX_LIKE
 
+#include "cat_coroutine.h"
 #include "cat_signal.h"
 #include "cat_event.h"
 #include "cat_time.h"
@@ -81,7 +82,25 @@ static cat_pid_t cat_os_wait_syscall(cat_pid_t pid, int *status, int options, vo
 #endif
     do {
 #ifdef CAT_OS_WAIT_HAVE_RUSAGE
+# if defined(CAT_OS_SOLARIS)
+        /* Solaris and illumos wait4 maps pid 0 to any child and every negative
+         * pid to process group -pid */
+        if (rusage == NULL) {
+            ret = waitpid(pid, status, options | WNOHANG);
+        } else if (pid == 0) {
+            cat_pid_t pgid = getpgrp();
+            if (likely(pgid > 0)) {
+                ret = wait4(-pgid, status, options | WNOHANG, (struct rusage *) rusage);
+            } else {
+                memset(rusage, 0, sizeof(struct rusage));
+                ret = waitpid(0, status, options | WNOHANG);
+            }
+        } else {
+            ret = wait4(pid == -1 ? 0 : pid, status, options | WNOHANG, (struct rusage *) rusage);
+        }
+# else
         ret = wait4(pid, status, options | WNOHANG, (struct rusage *) rusage);
+# endif // CAT_OS_SOLARIS
 #else
         ret = waitpid(pid, status, options | WNOHANG);
 #endif
@@ -392,7 +411,16 @@ CAT_API cat_pid_t cat_os_wait4_ex(cat_pid_t pid, int *status, int options, struc
 
 CAT_API cat_pid_t cat_os_fork(void)
 {
-    cat_pid_t pid = fork();
+    cat_bool_t locked = cat_globals_available() && CAT_COROUTINE_G(current) != NULL;
+    cat_pid_t pid;
+
+    if (locked) {
+        uv_mutex_lock(&CAT_COROUTINE_G(wakeup_lock));
+    }
+    pid = fork();
+    if (pid != 0 && locked) {
+        uv_mutex_unlock(&CAT_COROUTINE_G(wakeup_lock));
+    }
     if (pid == 0) {
         /* in the child: rebuild the event loop, so that the libuv handles work */
         cat_event_fork();
@@ -534,11 +562,15 @@ CAT_API cat_pid_t cat_os_waitpid_ex(cat_pid_t pid, int *status, int options, cat
         }
 
         /* Park once before the callback can wake this coroutine, so a wake never
-         * lands on a running coroutine. The callback is the only waker. */
+         * lands on a running coroutine. The callback is the only waker, and it
+         * comes from a wait thread, so the loop needs the wakeup handle held
+         * open while this coroutine is parked */
+        cat_coroutine_park_begin();
         cat_bool_t ret = cat_time_wait(CAT_TIMEOUT_FOREVER);
         while (ret && !task.done) {
             ret = cat_time_wait(CAT_TIMEOUT_FOREVER);
         }
+        cat_coroutine_park_end();
         (void) UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE);
 
         if (unlikely(!ret)) {

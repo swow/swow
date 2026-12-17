@@ -623,12 +623,16 @@ EOF
       SWOW_UV_CFLAGS="${SWOW_UV_CFLAGS} -D_LARGEFILE_SOURCE"
       SWOW_UV_INCLUDES="${SWOW_UV_INCLUDES} -I${ext_srcdir}/deps/libcat/deps/libuv/src -I${ext_srcdir}/deps/libcat/deps/libuv/include"
       SWOW_ADD_SOURCES(deps/libcat/deps/libuv/src,
+        alloc.c \
+        fs-common.c \
         fs-poll.c \
         idna.c \
         inet.c \
+        net-common.c \
         random.c \
         strscpy.c \
         strtok.c \
+        thread-common.c \
         threadpool.c \
         timer.c \
         uv-common.c \

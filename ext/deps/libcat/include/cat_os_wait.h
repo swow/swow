@@ -41,8 +41,13 @@ CAT_API cat_bool_t cat_os_wait_runtime_shutdown(void);
 /*
  * Fork the process, without blocking the coroutine.
  *
- * The child calls cat_event_fork() and gets a fresh event loop. The parent gets
- * the pid of the child, the child gets 0, and a failure gets -1.
+ * Hold the cross-thread wakeup lock across fork() and call cat_event_fork() in
+ * the child. The parent gets the pid of the child, the child gets 0, and a
+ * failure gets -1.
+ *
+ * Wakes queued before fork() are delivered in the child. A coroutine that is
+ * still parked for another thread keeps the child event loop referenced,
+ * because that other thread does not exist in the child
  */
 CAT_API cat_pid_t cat_os_fork(void);
 #endif

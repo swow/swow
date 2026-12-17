@@ -46,6 +46,15 @@ static void cat_async_close_callback(uv_handle_t *handle)
     }
 }
 
+static cat_always_inline void cat_async_close_handle(cat_async_t *async)
+{
+    /* a second close is a no-op, uv_close rejects a handle that is already
+     * closing */
+    if (!uv_is_closing((uv_handle_t *) &async->u.handle)) {
+        uv_close(&async->u.handle, cat_async_close_callback);
+    }
+}
+
 static void cat_async_callback(uv_async_t *handle)
 {
     cat_async_t *async = cat_container_of(handle, cat_async_t, u.async);
@@ -59,7 +68,7 @@ static void cat_async_callback(uv_async_t *handle)
         cat_coroutine_schedule(coroutine, THREAD, "Async");
     } else if (async->closing) {
         /* wait failed/cancelled and reach here */
-        uv_close(&async->u.handle, cat_async_close_callback);
+        cat_async_close_handle(async);
     }
 }
 
@@ -126,7 +135,8 @@ CAT_API cat_bool_t cat_async_wait_and_close(cat_async_t *async, cat_async_cleanu
             return cat_false;
         }
     } /* else thread done the work before we wait it, fast return */
-    uv_close(&async->u.handle, cat_async_close_callback); /* close it if it was done */
+    async->closing = cat_true;
+    cat_async_close_handle(async); /* close it if it was done */
 
     return cat_true;
 }
@@ -139,7 +149,8 @@ CAT_API cat_bool_t cat_async_cleanup(cat_async_t *async, cat_async_cleanup_callb
 
     if (async->done) {
         /* fast close it if it was done */
-        uv_close(&async->u.handle, cat_async_close_callback);
+        async->closing = cat_true;
+        cat_async_close_handle(async);
     } else {
         /* we can not close it here, because thread may access it later,
          * it will be closed in notify callback */
@@ -154,7 +165,23 @@ CAT_API cat_bool_t cat_async_close(cat_async_t *async, cat_async_cleanup_callbac
     CAT_ASYNC_CHECK_AVAILABILITY(async, return cat_false);
 
     async->cleanup = cleanup;
-    uv_close(&async->u.handle, cat_async_close_callback);
+    async->closing = cat_true;
+    cat_async_close_handle(async);
+
+    return cat_true;
+}
+
+CAT_API cat_bool_t cat_async_force_close(cat_async_t *async, cat_async_cleanup_callback cleanup)
+{
+    if (async->coroutine != NULL) {
+        cat_update_last_error(CAT_EINVAL, "Async is in waiting");
+        return cat_false;
+    }
+    if (!async->closing) {
+        async->cleanup = cleanup;
+        async->closing = cat_true;
+    }
+    cat_async_close_handle(async);
 
     return cat_true;
 }

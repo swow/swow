@@ -106,6 +106,12 @@ void uv__platform_loop_delete(uv_loop_t* loop) {
 
 
 int uv__io_fork(uv_loop_t* loop) {
+#ifdef HAVE_LIBCAT
+  if (loop->watchers != NULL) {
+    loop->watchers[loop->nwatchers] = NULL;
+    loop->watchers[loop->nwatchers + 1] = NULL;
+  }
+#endif
   uv__platform_loop_delete(loop);
 
   return uv__platform_loop_init(loop);
@@ -149,6 +155,9 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
   int add_failed;
   int user_timeout;
   int reset_timeout;
+#ifdef HAVE_LIBCAT
+  uint64_t fork_generation;
+#endif
 
   if (loop->nfds == 0) {
     assert(uv__queue_empty(&loop->watcher_queue));
@@ -156,11 +165,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
   }
 
   lfields = uv__get_internal_fields(loop);
+#ifdef HAVE_LIBCAT
+  fork_generation = lfields->fork_generation;
+#endif
 
   while (!uv__queue_empty(&loop->watcher_queue)) {
     q = uv__queue_head(&loop->watcher_queue);
     uv__queue_remove(q);
-    uv__queue_init(q);
 
     w = uv__queue_data(q, uv__io_t, watcher_queue);
     assert(w->pevents != 0);
@@ -309,6 +320,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
       } else {
         uv__metrics_update_idle_time(loop);
         uv__io_cb(loop, w, pe->revents);
+#ifdef HAVE_LIBCAT
+        if (lfields->fork_generation != fork_generation) {
+          loop->watchers[loop->nwatchers] = NULL;
+          loop->watchers[loop->nwatchers + 1] = NULL;
+          return;
+        }
+#endif
       }
 
       nevents++;
@@ -324,6 +342,13 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
     if (have_signals != 0) {
       uv__metrics_update_idle_time(loop);
       uv__signal_event(loop, &loop->signal_io_watcher, POLLIN);
+#ifdef HAVE_LIBCAT
+      if (lfields->fork_generation != fork_generation) {
+        loop->watchers[loop->nwatchers] = NULL;
+        loop->watchers[loop->nwatchers + 1] = NULL;
+        return;
+      }
+#endif
     }
 
     loop->watchers[loop->nwatchers] = NULL;
@@ -802,7 +827,7 @@ int uv_fs_event_start(uv_fs_event_t* handle,
 
   uv__io_start(handle->loop, &handle->event_watcher, POLLIN);
 
-  /* AHAFS wants someone to poll for it to start mointoring.
+  /* AHAFS wants someone to poll for it to start monitoring.
    *  so kick-start it so that we don't miss an event in the
    *  eventuality of an event that occurs in the current loop. */
   do {

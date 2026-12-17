@@ -128,11 +128,17 @@ typedef struct cat_mutex_s {
      */
     cat_atomic_bool_t held;
     /*
-     * The thread that holds the lock. A condition variable has to know whether
-     * the caller is the holder, and the lock itself can not answer that on
-     * Windows, where it is a critical section that the owning thread re-enters.
+     * The holder of the lock. A condition variable has to know whether the
+     * caller is the holder, and the lock itself can not answer that on Windows,
+     * where it is a critical section that the owning thread re-enters.
+     *
+     * Two fields, because the two wait modes ask different questions: a BLOCK
+     * waiter is a thread, and a parked waiter is a coroutine, which a thread
+     * identifier can not tell apart from another coroutine of the same thread.
+     * Both are cleared when the lock is released.
      */
-    cat_atomic_uint64_t owner;
+    cat_atomic_uint64_t owner_thread;
+    cat_atomic_uint64_t owner_coroutine;
     /* a BLOCK waiter sleeps here, and the release signals it */
     uv_cond_t wakeup;
     cat_sync_wait_t wait_mode;

@@ -96,6 +96,9 @@ CAT_API cat_event_io_defer_task_t *cat_event_io_defer_task_create(
  * if task callback has been called, it will return true, otherwise false. */
 CAT_API cat_bool_t cat_event_io_defer_task_close(cat_event_io_defer_task_t *task);
 
+/* Rebuild the event loop and cross-thread wakeup state in a forked child.
+ * In a multithreaded process, fork through cat_os_fork() so the cross-thread
+ * wakeup lock is held across the system call */
 CAT_API void cat_event_fork(void);
 
 CAT_API void cat_event_print_all_handles(cat_os_fd_t output);

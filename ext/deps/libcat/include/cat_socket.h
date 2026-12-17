@@ -520,6 +520,10 @@ CAT_GLOBALS_STRUCT_BEGIN(cat_socket) {
      * but currently only the internal sockets that need to be used are stored
      * e.g., server sockets for poll module. */
     struct cat_socket_internal_tree_s internal_tree;
+#ifdef CAT_OS_UNIX_LIKE
+    uint64_t inline_read_round;
+    unsigned int inline_read_count;
+#endif
     /* dns */
     // TODO: dns_cache (we should implement lru_cache)
 } CAT_GLOBALS_STRUCT_END(cat_socket);

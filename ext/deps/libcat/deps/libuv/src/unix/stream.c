@@ -907,10 +907,18 @@ static void uv__write_callbacks(uv_stream_t* stream) {
   uv_write_t* req;
   struct uv__queue* q;
   struct uv__queue pq;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  uint64_t fork_generation;
+#endif
 
   if (uv__queue_empty(&stream->write_completed_queue))
     return;
 
+#ifdef HAVE_LIBCAT
+  lfields = uv__get_internal_fields(stream->loop);
+  fork_generation = lfields->fork_generation;
+#endif
   uv__queue_move(&stream->write_completed_queue, &pq);
 
   while (!uv__queue_empty(&pq)) {
@@ -933,6 +941,17 @@ static void uv__write_callbacks(uv_stream_t* stream) {
     /* NOTE: call callback AFTER freeing the request data. */
     if (req->cb)
       req->cb(req, req->error);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation) {
+      if (!uv__queue_empty(&pq)) {
+        if (!uv__queue_empty(&stream->write_completed_queue))
+          uv__queue_add(&pq, &stream->write_completed_queue);
+        uv__queue_move(&pq, &stream->write_completed_queue);
+        uv__io_feed(stream->loop, &stream->io_watcher);
+      }
+      return;
+    }
+#endif
   }
 }
 
@@ -1046,6 +1065,13 @@ static void uv__read(uv_stream_t* stream) {
   int count;
   int err;
   int is_ipc;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  uint64_t fork_generation;
+
+  lfields = uv__get_internal_fields(stream->loop);
+  fork_generation = lfields->fork_generation;
+#endif
 
   /* Prevent loop starvation when the data comes in as fast as (or faster than)
    * we can read it. XXX Need to rearm fd if we switch to edge-triggered I/O.
@@ -1159,6 +1185,10 @@ static void uv__read(uv_stream_t* stream) {
       }
 #endif
       stream->read_cb(stream, nread, &buf);
+#ifdef HAVE_LIBCAT
+      if (lfields->fork_generation != fork_generation)
+        return;
+#endif
 
       /* Save a system call and return if we didn't fill the buffer
        * completely, on the assumption the next read() will fail with EOF.
@@ -1205,6 +1235,13 @@ int uv_shutdown(uv_shutdown_t* req, uv_stream_t* stream, uv_shutdown_cb cb) {
 
 void uv__stream_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
   uv_stream_t* stream;
+#ifdef HAVE_LIBCAT
+  uv__loop_internal_fields_t* lfields;
+  uint64_t fork_generation;
+
+  lfields = uv__get_internal_fields(loop);
+  fork_generation = lfields->fork_generation;
+#endif
 
   stream = container_of(w, uv_stream_t, io_watcher);
 
@@ -1220,8 +1257,13 @@ void uv__stream_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
 
   assert(uv__stream_fd(stream) >= 0);
 
-  if (events & (POLLIN | POLLERR))
+  if (events & (POLLIN | POLLERR)) {
     uv__read(stream);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      return;
+#endif
+  }
 
   if (uv__stream_fd(stream) == -1)
     return;  /* read_cb closed stream. */
@@ -1247,6 +1289,10 @@ void uv__stream_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
       uv_buf_t buf = { NULL, 0 };
       uv__stream_eof(stream, &buf);
     }
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      return;
+#endif
 
     if (uv__stream_fd(stream) == -1)
       return;  /* read_cb closed stream. */
@@ -1255,6 +1301,10 @@ void uv__stream_io(uv_loop_t* loop, uv__io_t* w, unsigned int events) {
   if (events & (POLLOUT | POLLERR | POLLHUP)) {
     uv__write(stream);
     uv__write_callbacks(stream);
+#ifdef HAVE_LIBCAT
+    if (lfields->fork_generation != fork_generation)
+      return;
+#endif
 
     /* Write queue drained. */
     if (uv__queue_empty(&stream->write_queue))

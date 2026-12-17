@@ -85,8 +85,7 @@ static void worker(void* arg) {
       break;
     }
 
-    uv__queue_remove(q);
-    uv__queue_init(q);  /* Signal uv_cancel() that the work req is executing. */
+    uv__queue_remove(q);  /* Signal uv_cancel() the work req is executing. */
 
     is_slow_work = 0;
     if (q == &run_slow_work_message) {
@@ -258,9 +257,64 @@ static void init_threads(void) {
 
 
 #ifndef _WIN32
+# ifdef HAVE_LIBCAT
+static int atfork_registered;
+static int atfork_mutex_locked;
+
+static void uv__threadpool_atfork_prepare(void) {
+  if (nthreads == 0)
+    return;
+
+  uv_mutex_lock(&mutex);
+  atfork_mutex_locked = 1;
+}
+
+
+static void uv__threadpool_atfork_parent(void) {
+  if (!atfork_mutex_locked)
+    return;
+
+  atfork_mutex_locked = 0;
+  uv_mutex_unlock(&mutex);
+}
+
+
+static void uv__threadpool_clear_queue(struct uv__queue* queue) {
+  struct uv__queue* q;
+  struct uv__queue* next_q;
+
+  for (q = queue->next; q != queue; q = next_q) {
+    next_q = q->next;
+    uv__queue_init(q);
+  }
+  uv__queue_init(queue);
+}
+# endif
+
 static void reset_once(void) {
   uv_once_t child_once = UV_ONCE_INIT;
+# ifdef HAVE_LIBCAT
+  if (atfork_mutex_locked) {
+    atfork_mutex_locked = 0;
+    memset(&mutex, 0, sizeof(mutex));
+    if (uv_mutex_init(&mutex))
+      abort();
+  }
+  if (nthreads > 0) {
+    uv__threadpool_clear_queue(&wq);
+    uv__threadpool_clear_queue(&slow_io_pending_wq);
+    uv__queue_init(&run_slow_work_message);
+  }
+# endif
   memcpy(&once, &child_once, sizeof(child_once));
+  /* The worker threads don't exist in the child. Forget them, so that
+   * uv__threadpool_cleanup() doesn't try to join them when the child never
+   * submits work and init_threads() doesn't start from the parent's counts
+   * when it does.
+   */
+  nthreads = 0;
+  idle_threads = 0;
+  slow_io_work_running = 0;
 }
 #endif
 
@@ -271,8 +325,22 @@ static void init_once(void) {
    * Note that this discards the global mutex and condition as well
    * as the work queue.
    */
+# ifdef HAVE_LIBCAT
+  if (!atfork_registered) {
+    /* Register signal atfork first so prepare acquires mutex before the
+     * signal lock, matching async signal delivery on worker threads.
+     */
+    uv__signal_global_once_init();
+    if (pthread_atfork(&uv__threadpool_atfork_prepare,
+                       &uv__threadpool_atfork_parent,
+                       &reset_once))
+      abort();
+    atfork_registered = 1;
+  }
+# else
   if (pthread_atfork(NULL, NULL, &reset_once))
     abort();
+# endif
 #endif
   init_threads();
 }
@@ -287,6 +355,9 @@ void uv__work_submit(uv_loop_t* loop,
   w->loop = loop;
   w->work = work;
   w->done = done;
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+  uv__get_internal_fields(loop)->work_in_flight++;
+#endif
   post(&w->wq, kind);
 }
 
@@ -328,13 +399,27 @@ void uv__work_done(uv_async_t* handle) {
   struct uv__queue wq;
   int err;
   int nevents;
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+  uv__loop_internal_fields_t* lfields;
+  struct uv__fork_queue_s fq;
+  uint64_t fork_generation;
+#endif
 
   loop = container_of(handle, uv_loop_t, wq_async);
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+  lfields = uv__get_internal_fields(loop);
+  fork_generation = lfields->fork_generation;
+#endif
   uv_mutex_lock(&loop->wq_mutex);
   uv__queue_move(&loop->wq, &wq);
   uv_mutex_unlock(&loop->wq_mutex);
 
   nevents = 0;
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+  fq.queue = &wq;
+  fq.prev = lfields->work_done_queues;
+  lfields->work_done_queues = &fq;
+#endif
 
   while (!uv__queue_empty(&wq)) {
     q = uv__queue_head(&wq);
@@ -342,9 +427,25 @@ void uv__work_done(uv_async_t* handle) {
 
     w = container_of(q, struct uv__work, wq);
     err = (w->work == uv__cancelled) ? UV_ECANCELED : 0;
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+    assert(lfields->work_in_flight > 0);
+    lfields->work_in_flight--;
+#endif
     w->done(w, err);
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+    if (lfields->fork_generation != fork_generation) {
+      if (lfields->work_done_queues == &fq)
+        lfields->work_done_queues = fq.prev;
+      return;
+    }
+#endif
     nevents++;
   }
+
+#if defined(HAVE_LIBCAT) && !defined(_WIN32)
+  if (lfields->work_done_queues == &fq)
+    lfields->work_done_queues = fq.prev;
+#endif
 
   /* This check accomplishes 2 things:
    * 1. Even if the queue was empty, the call to uv__work_done() should count

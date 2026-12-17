@@ -46,12 +46,6 @@ static void cat_process_exit_callback(uv_process_t* uprocess, int64_t exit_statu
     process->exit_status = exit_status;
     process->term_signal = term_signal;
 
-    /* notify all waiters */
-    cat_coroutine_t *waiter;
-    while ((waiter = cat_queue_front_data(&process->waiters, cat_coroutine_t, waiter.node))) {
-        cat_coroutine_schedule(waiter, PROCESS, "Process");
-    }
-
     if (process->orphaned) {
         /* the spawn removed the handle from the loop handle queue, so it can not
          * be closed; the child is reaped and the object freed here */
@@ -59,9 +53,17 @@ static void cat_process_exit_callback(uv_process_t* uprocess, int64_t exit_statu
         return;
     }
 
+    /* close before a waiter resumes: the schedule below switches to it at once,
+     * and it may close the handle itself */
     if (process->closing) {
         /* The caller released the object while the process still ran. */
         uv_close(&process->u.handle, cat_process_close_callback);
+    }
+
+    /* notify all waiters */
+    cat_coroutine_t *waiter;
+    while ((waiter = cat_queue_front_data(&process->waiters, cat_coroutine_t, waiter.node))) {
+        cat_coroutine_schedule(waiter, PROCESS, "Process");
     }
 }
 
@@ -120,6 +122,11 @@ CAT_API cat_process_t *cat_process_run(const cat_process_options_t *options)
     /* set callback */
     uoptions.exit_cb = cat_process_exit_callback;
 
+    if (unlikely(uoptions.stdio_count < 0)) {
+        cat_update_last_error(CAT_EINVAL, "Process stdio count is invalid");
+        return NULL;
+    }
+
     /* check stdio */
     if (uoptions.stdio_count > 0) {
         ustdio = (uv_stdio_container_t *) cat_malloc(sizeof(*ustdio) * uoptions.stdio_count);
@@ -129,12 +136,12 @@ CAT_API cat_process_t *cat_process_run(const cat_process_options_t *options)
             goto _out;
         }
 #endif
-    }
-    memcpy(ustdio, uoptions.stdio, sizeof(*ustdio) * uoptions.stdio_count);
-    for (n = 0; n < uoptions.stdio_count; n++) {
-        error = cat_process_check_stdio(&ustdio[n]);
-        if (unlikely(error != 0)) {
-            goto _out;
+        memcpy(ustdio, uoptions.stdio, sizeof(*ustdio) * uoptions.stdio_count);
+        for (n = 0; n < uoptions.stdio_count; n++) {
+            error = cat_process_check_stdio(&ustdio[n]);
+            if (unlikely(error != 0)) {
+                goto _out;
+            }
         }
     }
     uoptions.stdio = ustdio;
@@ -198,7 +205,12 @@ CAT_API cat_bool_t cat_process_wait(cat_process_t *process)
 
 CAT_API cat_bool_t cat_process_wait_ex(cat_process_t *process, cat_timeout_t timeout)
 {
-    if (unlikely(process != NULL && process->closing)) {
+    if (unlikely(process == NULL)) {
+        cat_update_last_error(CAT_EINVAL, "Process is null");
+        return cat_false;
+    }
+
+    if (unlikely(process->closing)) {
         cat_update_last_error(CAT_EINVAL, "Process is closing");
         return cat_false;
     }
@@ -239,12 +251,14 @@ CAT_API cat_bool_t cat_process_close(cat_process_t *process)
         return cat_false;
     }
 
+    /* the handle belongs to the loop from here on, so a second close must not
+     * close it again */
+    process->closing = cat_true;
     if (process->exited) {
         uv_close(&process->u.handle, cat_process_close_callback);
     } else {
         /* The exit callback reaps the child and releases the object, and the loop
          * does not wait for it. */
-        process->closing = cat_true;
         uv_unref(&process->u.handle);
     }
 
@@ -296,7 +310,12 @@ CAT_API int cat_process_get_term_signal(const cat_process_t *process)
 
 CAT_API cat_bool_t cat_process_kill(cat_process_t *process, int signum)
 {
-    if (unlikely(process != NULL && process->closing)) {
+    if (unlikely(process == NULL)) {
+        cat_update_last_error(CAT_EINVAL, "Process is null");
+        return cat_false;
+    }
+
+    if (unlikely(process->closing)) {
         cat_update_last_error(CAT_EINVAL, "Process is closing");
         return cat_false;
     }
@@ -305,11 +324,11 @@ CAT_API cat_bool_t cat_process_kill(cat_process_t *process, int signum)
     int error;
 
 #ifdef CAT_OS_WIN
-    if (signum != CAT_SIGKILL) {
-        /* A console control event goes to the process group by its id, and the
-         * uv handle path only terminates the process. A kill goes through uv,
-         * because uv records the signal on the handle and the status reports
-         * it. */
+    if (signum != CAT_SIGKILL && signum != CAT_SIGINT) {
+        /* A console break event goes to the process group by its id, and signal
+         * zero checks liveness without clearing exit_signal on the handle.
+         * SIGKILL and SIGINT go through uv_process_kill() so libuv terminates
+         * the owned process handle and records term_signal */
         return cat_kill_ex(process->u.process.pid, signum);
     }
 #endif

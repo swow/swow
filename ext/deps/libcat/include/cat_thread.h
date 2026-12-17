@@ -86,6 +86,8 @@ struct cat_thread_s {
     /* 4 byte */
     cat_atomic_uint32_t state;
     cat_thread_create_flags_t create_flags;
+    /* callers inside cat_thread_join, high bit marks the thread reaped */
+    cat_atomic_uint32_t joiners;
     /* at most CAT_THREAD_NAME_MAX bytes plus the terminator, kept last */
     char name[CAT_THREAD_NAME_MAX + 1];
 };
@@ -175,8 +177,11 @@ CAT_API cat_bool_t cat_thread_create_ex(cat_thread_t *thread, cat_thread_routine
  * gives its thread back to the event loop, and every other coroutine of it keeps
  * running.
  *
+ * Only one joiner receives cat_true; it waits for concurrent joiners to release
+ * the object before returning, so the winner may free thread immediately.
+ *
  * cat_false on a timeout (CAT_ETIMEDOUT), on a thread that is not joinable
- * (CAT_EMISUSE), and when a thread tries to join itself (CAT_EMISUSE).
+ * (CAT_EMISUSE), and when a thread tries to join itself (CAT_EMISUSE)
  */
 CAT_API cat_bool_t cat_thread_join(cat_thread_t *thread, cat_timeout_t timeout);
 
