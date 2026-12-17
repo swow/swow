@@ -34,6 +34,7 @@ extern "C" {
 #include "zend_API.h"
 #include "zend_builtin_functions.h"
 #include "zend_closures.h"
+#include "zend_exceptions.h"
 #include "zend_interfaces.h"
 #include "zend_smart_str.h"
 #include "zend_variables.h"
@@ -61,6 +62,24 @@ void swow_wrapper_shutdown(void);
 #define ZEND_FALLTHROUGH CAT_FALLTHROUGH
 #define zend_hash_find_known_hash _zend_hash_find_known_hash
 SWOW_WRAPPER_API zend_string* ZEND_FASTCALL zend_ulong_to_str(zend_ulong num);
+static zend_always_inline bool zend_is_graceful_exit(const zend_object *ex)
+{
+    (void) ex;
+    return false;
+}
+#ifndef ZSTR_INIT_LITERAL
+# define ZSTR_INIT_LITERAL(s, persistent) (zend_string_init((s), strlen(s), (persistent)))
+#endif
+#ifndef ZEND_BIND_EXPLICIT
+# define ZEND_BIND_EXPLICIT 0
+#endif
+#ifndef PHP_IS_TRANSIENT_ERROR
+# if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+#  define PHP_IS_TRANSIENT_ERROR(err) ((err) == EAGAIN || (err) == EWOULDBLOCK)
+# else
+#  define PHP_IS_TRANSIENT_ERROR(err) ((err) == EAGAIN)
+# endif
+#endif
 #endif
 /* }}} */
 
@@ -173,6 +192,14 @@ static inline void zend_argument_must_not_be_empty_error(uint32_t arg_num)
 #else
 # define swow_stream_xport_register(protocol, factory) \
     (php_stream_xport_register(protocol, factory), SUCCESS)
+#endif
+
+#ifndef PHP_SOCKET_FMT
+# ifdef PHP_WIN32
+#  define PHP_SOCKET_FMT "%" PRIxPTR
+# else
+#  define PHP_SOCKET_FMT "%d"
+# endif
 #endif
 
 #ifndef ZEND_CONTAINER_OF
