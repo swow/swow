@@ -44,17 +44,21 @@ typedef struct swow_watchdog_s {
     swow_atomic_bool *vm_interrupt_ptr;
     /* Snapshot of the execution location, written by the watched thread and
      * read by the watchdog thread: walking the execute stack from another
-     * thread is not safe, so the location is captured where it is stable. */
-    cat_atomic_uint32_t location_seq;
+     * thread is not safe, so the location is captured where it is stable */
+    uv_mutex_t location_mutex;
     char location[512];
+    /* Snapshot of the active coroutine id and count, published atomically by
+     * the watched thread so the watchdog thread never dereferences a coroutine
+     * pointer that could finish concurrently */
+    cat_atomic_bool_t has_current_coroutine;
+    cat_atomic_uint64_t current_coroutine_id;
+    cat_atomic_uint32_t coroutine_count;
     /* Flag indicating syscall blocking was detected, will be checked when VM resumes */
     cat_atomic_bool_t syscall_blocked;
     /* Delay scheduling time (nanoseconds) on CPU blocking, 0 means schedule immediately */
     cat_timeout_t delay;
-    /* User-defined alerter zval reference (for lifetime management) */
-    zval z_alerter;
-    /* User-defined alerter call info cache (only used in CPU blocking scenario) */
-    zend_fcall_info_cache alerter;
+    /* User-defined alerter callable and FCC storage */
+    swow_fcall_storage_t alerter;
 } swow_watchdog_t;
 
 /* loader */
@@ -66,6 +70,8 @@ zend_result swow_watchdog_runtime_shutdown(INIT_FUNC_ARGS);
 
 /* helper */
 
+SWOW_API void swow_watchdog_capture_execute_location(swow_watchdog_t *s_watchdog);
+
 static zend_always_inline swow_watchdog_t *swow_watchdog_get_from_handle(cat_watchdog_t *watchdog)
 {
     return cat_container_of(watchdog, swow_watchdog_t, watchdog);
@@ -75,6 +81,16 @@ static zend_always_inline swow_watchdog_t *swow_watchdog_get_current(void)
 {
     cat_watchdog_t *watchdog = CAT_WATCH_DOG_G(watchdog);
     return watchdog != NULL ? swow_watchdog_get_from_handle(watchdog) : NULL;
+}
+
+static zend_always_inline void swow_watchdog_sync_coroutine_state(void)
+{
+    if (EXPECTED(SWOW_G(runtime_state) == SWOW_RUNTIME_STATE_RUNNING)) {
+        swow_watchdog_t *s_watchdog = swow_watchdog_get_current();
+        if (UNEXPECTED(s_watchdog != NULL)) {
+            swow_watchdog_capture_execute_location(s_watchdog);
+        }
+    }
 }
 
 /* APIs */

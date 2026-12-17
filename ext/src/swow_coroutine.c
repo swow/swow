@@ -20,6 +20,7 @@
 
 #include "swow_debug.h"
 #include "swow_hook.h"
+#include "swow_watchdog.h"
 
 #ifdef SWOW_COROUTINE_MOCK_FIBER_CONTEXT
 # include "zend_observer.h"
@@ -260,6 +261,7 @@ static zval *swow_coroutine_function(zval *z_data)
     fci.retval = &retval;
 
     ZEND_ASSERT(executor != NULL);
+    swow_watchdog_sync_coroutine_state();
 
     zend_try {
         /* add to s_coroutines map (we can not add before run otherwise refcount would never be 0) */
@@ -866,6 +868,7 @@ static void swow_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 
     /* resume C coroutine */
     cat_coroutine_jump_standard(&s_coroutine->coroutine, z_data, retval);
+    swow_watchdog_sync_coroutine_state();
 
     /* get from s_coroutine */
     s_coroutine = swow_coroutine_get_from(current_s_coroutine);

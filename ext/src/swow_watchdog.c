@@ -27,12 +27,12 @@ SWOW_API zend_class_entry *swow_watchdog_ce;
 
 SWOW_API zend_class_entry *swow_watchdog_exception_ce;
 
-static swow_interrupt_function_t original_zend_interrupt_function = (swow_interrupt_function_t) -1;
+static swow_interrupt_function_t original_zend_interrupt_function = NULL;
 
 /* Capture the current execution location. This runs on the watched thread, so
  * walking the execute stack is safe here; the watchdog thread only reads the
  * resulting text. */
-static void swow_watchdog_capture_execute_location(swow_watchdog_t *s_watchdog)
+SWOW_API void swow_watchdog_capture_execute_location(swow_watchdog_t *s_watchdog)
 {
     zend_execute_data *execute_data = EG(current_execute_data);
     const char *filename = NULL;
@@ -78,29 +78,23 @@ static void swow_watchdog_capture_execute_location(swow_watchdog_t *s_watchdog)
         length = (int) sizeof(line) - 1;
     }
 
-    /* Publish the text with a version counter, so a reader never sees a
-     * half-written snapshot */
-    cat_atomic_uint32_fetch_add(&s_watchdog->location_seq, 1);
+    cat_coroutine_t *current_coroutine = CAT_COROUTINE_G(current);
+    cat_atomic_bool_store(&s_watchdog->has_current_coroutine, current_coroutine != NULL);
+    cat_atomic_uint64_store(&s_watchdog->current_coroutine_id, current_coroutine != NULL ? current_coroutine->id : 0);
+    cat_atomic_uint32_store(&s_watchdog->coroutine_count, CAT_COROUTINE_G(count));
+    uv_mutex_lock(&s_watchdog->location_mutex);
     memcpy(s_watchdog->location, line, (size_t) length);
     s_watchdog->location[length] = '\0';
-    cat_atomic_uint32_fetch_add(&s_watchdog->location_seq, 1);
+    uv_mutex_unlock(&s_watchdog->location_mutex);
 }
 
 static cat_bool_t swow_watchdog_read_execute_location(swow_watchdog_t *s_watchdog, char *buffer, size_t size)
 {
-    for (int attempt = 0; attempt < 4; attempt++) {
-        uint32_t before = cat_atomic_uint32_load(&s_watchdog->location_seq);
-        if ((before & 1) != 0) {
-            continue;
-        }
-        memcpy(buffer, s_watchdog->location, size);
-        buffer[size - 1] = '\0';
-        if (cat_atomic_uint32_load(&s_watchdog->location_seq) == before) {
-            return cat_true;
-        }
-    }
-
-    return cat_false;
+    uv_mutex_lock(&s_watchdog->location_mutex);
+    memcpy(buffer, s_watchdog->location, size);
+    uv_mutex_unlock(&s_watchdog->location_mutex);
+    buffer[size - 1] = '\0';
+    return buffer[0] != '\0';
 }
 
 SWOW_API void swow_watchdog_alert_standard(cat_watchdog_t *watchdog)
@@ -134,16 +128,18 @@ SWOW_API void swow_watchdog_alert_standard(cat_watchdog_t *watchdog)
                 location,
                 sizeof(location)
             );
-            cat_coroutine_t *current_coroutine = watchdog->globals->current;
+            cat_bool_t has_current_coroutine = cat_atomic_bool_load(&s_watchdog->has_current_coroutine);
+            cat_coroutine_id_t current_coroutine_id = cat_atomic_uint64_load(&s_watchdog->current_coroutine_id);
+            cat_coroutine_count_t coroutine_count = cat_atomic_uint32_load(&s_watchdog->coroutine_count);
 
             /* Output standard warning first */
             cat_watchdog_alert_standard(watchdog);
 
             /* Output detailed location info for debugging */
-            if (current_coroutine != NULL) {
+            if (has_current_coroutine) {
                 fprintf(stderr,
                     "         Coroutine: #" CAT_COROUTINE_ID_FMT " (total: " CAT_COROUTINE_COUNT_FMT ")\n",
-                    current_coroutine->id, watchdog->globals->count);
+                    current_coroutine_id, coroutine_count);
             }
 
             if (has_location && location[0] != '\0') {
@@ -192,7 +188,7 @@ static cat_bool_t swow_watchdog_is_backtrace_safe(void)
 /* Call user alerter with blocking type parameter */
 static void swow_watchdog_call_alerter(swow_watchdog_t *s_watchdog, const char *blocking_type, cat_bool_t is_delayed)
 {
-    if (s_watchdog->alerter.function_handler == NULL) {
+    if (!swow_fcall_storage_is_available(&s_watchdog->alerter)) {
         return;
     }
 
@@ -202,9 +198,17 @@ static void swow_watchdog_call_alerter(swow_watchdog_t *s_watchdog, const char *
     }
 
     zend_fcall_info fci = empty_fcall_info;
-    zval retval, z_type;
+    swow_fcall_storage_t local_alerter;
+    swow_atomic_bool *vm_interrupt_ptr = s_watchdog->vm_interrupt_ptr;
+    zval retval, z_type, z_alerter_ptr;
 
     ZVAL_UNDEF(&retval);
+    /* Clone the callable storage and any trampoline handler locally because the
+     * callback may fire multiple times or stop the watchdog mid-invocation */
+    ZVAL_PTR(&z_alerter_ptr, &s_watchdog->alerter);
+    if (UNEXPECTED(!swow_fcall_storage_create(&local_alerter, &z_alerter_ptr))) {
+        return;
+    }
     fci.size = sizeof(fci);
     fci.param_count = 1;
     fci.params = &z_type;
@@ -213,13 +217,16 @@ static void swow_watchdog_call_alerter(swow_watchdog_t *s_watchdog, const char *
     ZVAL_STRING(&z_type, blocking_type);
 
     /* Save and clear vm_interrupt to prevent being triggered again in PHP alerter function */
-    bool original_vm_interrupt = swow_atomic_bool_exchange(s_watchdog->vm_interrupt_ptr, 0);
+    bool original_vm_interrupt = swow_atomic_bool_exchange(vm_interrupt_ptr, 0);
 
-    (void) zend_call_function(&fci, &s_watchdog->alerter);
+    (void) swow_call_function_anyway(&fci, &local_alerter.fcc);
 
-    /* Restore original vm_interrupt value in case it was set by other reasons */
-    swow_atomic_bool_store(s_watchdog->vm_interrupt_ptr, original_vm_interrupt);
+    /* Restore original vm_interrupt value when it was set before the callback */
+    if (original_vm_interrupt) {
+        swow_atomic_bool_store(vm_interrupt_ptr, 1);
+    }
 
+    swow_fcall_storage_release(&local_alerter);
     zval_ptr_dtor(&retval);
     zval_ptr_dtor(&z_type);
 }
@@ -251,7 +258,7 @@ static void swow_watchdog_interrupt_function(zend_execute_data *execute_data)
         /* re-check if current switches still equal to last_switches  */
         if (CAT_COROUTINE_G(switches) == watchdog->last_switches) {
             /* CPU blocking detected */
-            if (s_watchdog->alerter.function_handler == NULL) {
+            if (!swow_fcall_storage_is_available(&s_watchdog->alerter)) {
                 /* No user alerter, use default delay scheduling */
                 if (
                     !cat_time_wait(s_watchdog->delay) &&
@@ -275,48 +282,57 @@ _end:
 SWOW_API cat_bool_t swow_watchdog_run(cat_timeout_t quantum, cat_timeout_t threshold, zval *z_alerter)
 {
     swow_watchdog_t *s_watchdog;
-    zend_fcall_info_cache fcc = empty_fcall_info_cache;
+    swow_fcall_storage_t alerter;
     cat_timeout_t delay = 0;
     cat_bool_t ret;
 
+    ZVAL_UNDEF(&alerter.z_callable);
+    alerter.fcc = empty_fcall_info_cache;
+
     if (z_alerter != NULL) {
+        ZVAL_DEREF(z_alerter);
         switch (Z_TYPE_P(z_alerter)) {
             case IS_NULL:
             case IS_LONG:
             case IS_DOUBLE:
                 delay = zval_get_long(z_alerter);
-                z_alerter = NULL;
                 break;
-            default: {
-                char *error;
-                if (!zend_is_callable_ex(z_alerter, NULL, 0, NULL, &fcc, &error)) {
-                    cat_update_last_error(CAT_EMISUSE, "Watchdog alerter must be numeric or callable, %s", error);
-                    efree(error);
+            default:
+                if (!swow_fcall_storage_create(&alerter, z_alerter)) {
+                    cat_update_last_error_with_previous("Watchdog alerter must be numeric or callable");
                     return cat_false;
                 }
-                efree(error);
-            }
+                break;
         }
     }
 
     s_watchdog = (swow_watchdog_t *) emalloc(sizeof(*s_watchdog));
+    if (uv_mutex_init(&s_watchdog->location_mutex) != 0) {
+        if (swow_fcall_storage_is_available(&alerter)) {
+            swow_fcall_storage_release(&alerter);
+        }
+        efree(s_watchdog);
+        cat_update_last_error_of_syscall("Watchdog location mutex init failed");
+        return cat_false;
+    }
     cat_atomic_bool_init(&s_watchdog->vm_interrupted, cat_false);
     s_watchdog->vm_interrupt_ptr = &EG(vm_interrupt);
-    cat_atomic_uint32_store(&s_watchdog->location_seq, 0);
     s_watchdog->location[0] = '\0';
+    cat_atomic_bool_init(&s_watchdog->has_current_coroutine, cat_false);
+    cat_atomic_uint64_init(&s_watchdog->current_coroutine_id, 0);
+    cat_atomic_uint32_init(&s_watchdog->coroutine_count, 0);
+    swow_watchdog_capture_execute_location(s_watchdog);
     cat_atomic_bool_init(&s_watchdog->syscall_blocked, cat_false);
     s_watchdog->delay = delay;
-    s_watchdog->alerter = fcc;
-    if (z_alerter != NULL) {
-        ZVAL_COPY(&s_watchdog->z_alerter, z_alerter);
-    } else {
-        ZVAL_NULL(&s_watchdog->z_alerter);
-    }
+    s_watchdog->alerter = alerter;
 
     ret = cat_watchdog_run(&s_watchdog->watchdog, quantum, threshold, swow_watchdog_alert_standard);
 
     if (!ret) {
-        Z_TRY_DELREF(s_watchdog->z_alerter);
+        if (swow_fcall_storage_is_available(&s_watchdog->alerter)) {
+            swow_fcall_storage_release(&s_watchdog->alerter);
+        }
+        uv_mutex_destroy(&s_watchdog->location_mutex);
         efree(s_watchdog);
         return cat_false;
     }
@@ -335,7 +351,10 @@ SWOW_API cat_bool_t swow_watchdog_stop(void)
         return cat_false;
     }
 
-    zval_ptr_dtor(&s_watchdog->z_alerter);
+    if (swow_fcall_storage_is_available(&s_watchdog->alerter)) {
+        swow_fcall_storage_release(&s_watchdog->alerter);
+    }
+    uv_mutex_destroy(&s_watchdog->location_mutex);
     efree(s_watchdog);
 
     return cat_true;
@@ -360,11 +379,6 @@ static PHP_METHOD(Swow_Watchdog, run)
         Z_PARAM_LONG(threshold)
         Z_PARAM_ZVAL(z_alerter)
     ZEND_PARSE_PARAMETERS_END();
-
-    if (original_zend_interrupt_function == (swow_interrupt_function_t) -1) {
-        original_zend_interrupt_function = zend_interrupt_function;
-        zend_interrupt_function = swow_watchdog_interrupt_function;
-    }
 
     ret = swow_watchdog_run(quantum, threshold, z_alerter);
 
@@ -424,11 +438,18 @@ zend_result swow_watchdog_module_init(INIT_FUNC_ARGS)
         "Swow\\WatchdogException", swow_exception_ce, NULL, NULL, NULL, cat_true, cat_true, NULL, NULL, 0
     );
 
+    original_zend_interrupt_function = zend_interrupt_function;
+    zend_interrupt_function = swow_watchdog_interrupt_function;
+
     return SUCCESS;
 }
 
 zend_result swow_watchdog_module_shutdown(INIT_FUNC_ARGS)
 {
+    if (zend_interrupt_function == swow_watchdog_interrupt_function) {
+        zend_interrupt_function = original_zend_interrupt_function;
+    }
+
     if (!cat_watchdog_module_shutdown()) {
         return FAILURE;
     }
