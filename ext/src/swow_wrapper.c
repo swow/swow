@@ -292,32 +292,66 @@ SWOW_API void swow_object_properties_clean(zend_object *object)
     zval *p, *end;
 
     if (object->properties) {
-        if (EXPECTED(!(GC_FLAGS(object->properties) & IS_ARRAY_IMMUTABLE))) {
-            if (EXPECTED(GC_DELREF(object->properties) == 0)
-                    && EXPECTED(GC_TYPE(object->properties) != IS_NULL)) {
-                zend_array_destroy(object->properties);
+        HashTable *properties = object->properties;
+        object->properties = NULL;
+        if (EXPECTED(!(GC_FLAGS(properties) & IS_ARRAY_IMMUTABLE))) {
+            if (EXPECTED(GC_DELREF(properties) == 0)
+                    && EXPECTED(GC_TYPE(properties) != IS_NULL)) {
+                zend_array_destroy(properties);
             }
         }
-        object->properties = NULL;
     }
     p = object->properties_table;
     if (EXPECTED(object->ce->default_properties_count)) {
         end = p + object->ce->default_properties_count;
         do {
             zend_property_info *prop_info = zend_get_property_info_for_slot(object, p);
-            if (Z_REFCOUNTED_P(p)) {
-                if (UNEXPECTED(Z_ISREF_P(p)) &&
-                        (ZEND_DEBUG || ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(p)))) {
-                    if (ZEND_TYPE_IS_SET(prop_info->type)) {
-                        ZEND_REF_DEL_TYPE_SOURCE(Z_REF_P(p), prop_info);
+            zval *deref = p;
+            zend_object *guarded_obj = NULL;
+            zval value;
+
+            if (UNEXPECTED(Z_ISREF_P(deref)) && GC_REFCOUNT(Z_REF_P(deref)) == 1) {
+                deref = Z_REFVAL_P(deref);
+            }
+            /* Run an owned object destructor while the slot still holds the object
+             * so reads see it and writes cannot drop its last reference mid-call */
+            if (Z_TYPE_P(deref) == IS_OBJECT) {
+                zend_object *child = Z_OBJ_P(deref);
+                if (GC_REFCOUNT(child) == 1 && !(OBJ_FLAGS(child) & IS_OBJ_DESTRUCTOR_CALLED)) {
+                    GC_ADD_FLAGS(child, IS_OBJ_DESTRUCTOR_CALLED);
+                    if (child->handlers->dtor_obj != zend_objects_destroy_object
+                            || child->ce->destructor != NULL) {
+                        guarded_obj = child;
+                        GC_ADDREF(guarded_obj);
+                        guarded_obj->handlers->dtor_obj(guarded_obj);
                     }
                 }
-                i_zval_ptr_dtor(p);
             }
-            if (ZEND_TYPE_IS_SET(prop_info->type)) {
+
+            ZVAL_COPY_VALUE(&value, p);
+            if (prop_info != NULL && ZEND_TYPE_IS_SET(prop_info->type)) {
                 ZVAL_UNDEF(p);
+#ifdef IS_PROP_UNINIT
+                Z_PROP_FLAG_P(p) = IS_PROP_UNINIT;
+#endif
             } else {
                 ZVAL_NULL(p);
+#ifdef IS_PROP_UNINIT
+                Z_PROP_FLAG_P(p) = 0;
+#endif
+            }
+
+            if (Z_REFCOUNTED_P(&value)) {
+                if (UNEXPECTED(Z_ISREF_P(&value)) &&
+                        (ZEND_DEBUG || ZEND_REF_HAS_TYPE_SOURCES(Z_REF_P(&value)))) {
+                    if (prop_info != NULL && ZEND_TYPE_IS_SET(prop_info->type)) {
+                        ZEND_REF_DEL_TYPE_SOURCE(Z_REF_P(&value), prop_info);
+                    }
+                }
+                i_zval_ptr_dtor(&value);
+            }
+            if (guarded_obj != NULL) {
+                OBJ_RELEASE(guarded_obj);
             }
             p++;
         } while (p != end);
