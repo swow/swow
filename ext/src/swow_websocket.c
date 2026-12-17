@@ -95,6 +95,29 @@ static zend_object *swow_websocket_header_create_object(zend_class_entry *ce)
         } \
     } while (0)
 
+#define SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(_s_header, _header) do { \
+    SWOW_BUFFER_CHECK_LOCK(_s_header); \
+    cat_websocket_header_t _saved_header = *(_header); \
+    size_t _old_length = (_s_header)->buffer.length; \
+    swow_buffer_cow(_s_header); \
+    if ((_s_header)->buffer.value != (char *) (_header)) { \
+        _header = (cat_websocket_header_t *) (_s_header)->buffer.value; \
+        size_t _header_size = (size_t) cat_websocket_header_get_size(&_saved_header); \
+        size_t _keep = MIN(sizeof(*(_header)), MAX(_old_length, _header_size)); \
+        memcpy(_header, &_saved_header, _keep); \
+        if (_keep < sizeof(*(_header))) { \
+            memset(((char *) (_header)) + _keep, 0, sizeof(*(_header)) - _keep); \
+        } \
+    } \
+} while (0)
+
+#define SWOW_WEBSOCKET_HEADER_PAYLOAD_LENGTH_CHECK(payload_length, arg_num) do { \
+    if (UNEXPECTED((payload_length) < 0)) { \
+        zend_argument_value_error(arg_num, "can not be negative"); \
+        RETURN_THROWS(); \
+    } \
+} while (0)
+
 #define SWOW_WEBSOCKET_HEADER_MASKING_KEY_CHECK(masking_key, arg_num) do { \
     if (masking_key == NULL || ZSTR_LEN(masking_key) == 0) { \
         masking_key = NULL; \
@@ -136,7 +159,9 @@ static PHP_METHOD(Swow_WebSocket_Header, __construct)
         Z_PARAM_STR(masking_key)
     ZEND_PARSE_PARAMETERS_END();
 
-    SWOW_WEBSOCKET_HEADER_MASKING_KEY_CHECK(masking_key, 3);
+    SWOW_WEBSOCKET_HEADER_PAYLOAD_LENGTH_CHECK(payload_length, 6);
+    SWOW_WEBSOCKET_HEADER_MASKING_KEY_CHECK(masking_key, 7);
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
 
     cat_websocket_header_init(header);
     header->fin = fin;
@@ -190,7 +215,9 @@ static PHP_METHOD(Swow_WebSocket_Header, setOpcode)
         Z_PARAM_LONG(opcode)
     ZEND_PARSE_PARAMETERS_END();
 
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
     header->opcode = opcode;
+    swow_buffer_virtual_write(s_header, 0, cat_websocket_header_get_size(header));
 
     RETURN_THIS();
 }
@@ -220,7 +247,9 @@ static PHP_METHOD(Swow_WebSocket_Header, setFin)
         Z_PARAM_BOOL(fin)
     ZEND_PARSE_PARAMETERS_END();
 
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
     header->fin = fin;
+    swow_buffer_virtual_write(s_header, 0, cat_websocket_header_get_size(header));
 
     RETURN_THIS();
 }
@@ -249,7 +278,9 @@ static PHP_METHOD(Swow_WebSocket_Header, setRSV1)
         Z_PARAM_BOOL(rsv1)
     ZEND_PARSE_PARAMETERS_END();
 
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
     header->rsv1 = rsv1;
+    swow_buffer_virtual_write(s_header, 0, cat_websocket_header_get_size(header));
 
     RETURN_THIS();
 }
@@ -278,7 +309,9 @@ static PHP_METHOD(Swow_WebSocket_Header, setRSV2)
         Z_PARAM_BOOL(rsv2)
     ZEND_PARSE_PARAMETERS_END();
 
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
     header->rsv2 = rsv2;
+    swow_buffer_virtual_write(s_header, 0, cat_websocket_header_get_size(header));
 
     RETURN_THIS();
 }
@@ -307,7 +340,9 @@ static PHP_METHOD(Swow_WebSocket_Header, setRSV3)
         Z_PARAM_BOOL(rsv3)
     ZEND_PARSE_PARAMETERS_END();
 
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
     header->rsv3 = rsv3;
+    swow_buffer_virtual_write(s_header, 0, cat_websocket_header_get_size(header));
 
     RETURN_THIS();
 }
@@ -318,8 +353,23 @@ static PHP_METHOD(Swow_WebSocket_Header, setRSV3)
 static PHP_METHOD(Swow_WebSocket_Header, getPayloadLength)
 {
     SWOW_WEBSOCKET_HEADER_GETTER(s_header, header);
+    uint64_t payload_length;
 
-    RETURN_LONG(cat_websocket_header_get_payload_length(header));
+    ZEND_PARSE_PARAMETERS_NONE();
+
+    if (UNEXPECTED(s_header->buffer.length < CAT_WEBSOCKET_HEADER_MIN_SIZE ||
+        s_header->buffer.length < (size_t) cat_websocket_header_get_size(header))) {
+        zend_throw_error(NULL, "WebSocket header is incomplete");
+        RETURN_THROWS();
+    }
+
+    payload_length = cat_websocket_header_get_payload_length(header);
+    if (UNEXPECTED(payload_length > (uint64_t) ZEND_LONG_MAX)) {
+        zend_value_error("WebSocket payload length exceeds PHP_INT_MAX");
+        RETURN_THROWS();
+    }
+
+    RETURN_LONG((zend_long) payload_length);
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_WebSocket_Header_setPayloadLength, 0, 1, IS_STATIC, 0)
@@ -335,7 +385,9 @@ static PHP_METHOD(Swow_WebSocket_Header, setPayloadLength)
         Z_PARAM_LONG(payload_length)
     ZEND_PARSE_PARAMETERS_END();
 
-    cat_websocket_header_set_payload_length(header, payload_length);
+    SWOW_WEBSOCKET_HEADER_PAYLOAD_LENGTH_CHECK(payload_length, 1);
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
+    cat_websocket_header_set_payload_length(header, (uint64_t) payload_length);
     swow_buffer_update(s_header, cat_websocket_header_get_size(header));
 
     RETURN_THIS();
@@ -362,6 +414,12 @@ static PHP_METHOD(Swow_WebSocket_Header, getMaskingKey)
 
     ZEND_PARSE_PARAMETERS_NONE();
 
+    if (UNEXPECTED(s_header->buffer.length < CAT_WEBSOCKET_HEADER_MIN_SIZE ||
+        s_header->buffer.length < (size_t) cat_websocket_header_get_size(header))) {
+        zend_throw_error(NULL, "WebSocket header is incomplete");
+        RETURN_THROWS();
+    }
+
     masking_key = cat_websocket_header_get_masking_key(header);
     if (masking_key == NULL) {
         RETURN_EMPTY_STRING();
@@ -385,6 +443,7 @@ static PHP_METHOD(Swow_WebSocket_Header, setMaskingKey)
     ZEND_PARSE_PARAMETERS_END();
 
     SWOW_WEBSOCKET_HEADER_MASKING_KEY_CHECK(masking_key, 1);
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
 
     cat_websocket_header_set_masking_key(header, masking_key != NULL ? ZSTR_VAL(masking_key) : NULL);
     swow_buffer_update(s_header, cat_websocket_header_get_size(header));
@@ -409,11 +468,13 @@ static PHP_METHOD(Swow_WebSocket_Header, setPayloadInfo)
         Z_PARAM_STR(masking_key)
     ZEND_PARSE_PARAMETERS_END();
 
+    SWOW_WEBSOCKET_HEADER_PAYLOAD_LENGTH_CHECK(payload_length, 1);
     SWOW_WEBSOCKET_HEADER_MASKING_KEY_CHECK(masking_key, 2);
+    SWOW_WEBSOCKET_HEADER_PREPARE_WRITE(s_header, header);
 
     cat_websocket_header_set_payload_info(
         header,
-        payload_length,
+        (uint64_t) payload_length,
         masking_key != NULL ? ZSTR_VAL(masking_key) : NULL
     );
     swow_buffer_update(s_header, cat_websocket_header_get_size(header));
@@ -432,29 +493,31 @@ static PHP_METHOD(Swow_WebSocket_Header, __debugInfo)
     ZEND_PARSE_PARAMETERS_NONE();
 
     array_init(&z_debug_info);
+    if (s_header->buffer.length < CAT_WEBSOCKET_HEADER_MIN_SIZE) {
+        RETURN_DEBUG_INFO_WITH_PROPERTIES(&z_debug_info);
+    }
     add_assoc_long(&z_debug_info, "opcode", header->opcode);
     add_assoc_bool(&z_debug_info, "fin", header->fin);
     add_assoc_bool(&z_debug_info, "rsv1", header->rsv1);
     add_assoc_bool(&z_debug_info, "rsv2", header->rsv2);
     add_assoc_bool(&z_debug_info, "rsv3", header->rsv3);
     add_assoc_bool(&z_debug_info, "mask", header->mask);
-    add_assoc_long(&z_debug_info, "payload_length", cat_websocket_header_get_payload_length(header));
-    do {
+    if (s_header->buffer.length >= (size_t) cat_websocket_header_get_size(header)) {
+        add_assoc_long(&z_debug_info, "payload_length", cat_websocket_header_get_payload_length(header));
         const char *masking_key = cat_websocket_header_get_masking_key(header);
-        if (masking_key == NULL) {
-            break;
+        if (masking_key != NULL) {
+            char *escaped_masking_key;
+            size_t escaped_masking_key_length;
+            cat_str_quote_ex(
+                masking_key, CAT_WEBSOCKET_MASKING_KEY_LENGTH,
+                &escaped_masking_key, &escaped_masking_key_length,
+                CAT_STR_QUOTE_STYLE_FLAG_OMIT_LEADING_TRAILING_QUOTES | CAT_STR_QUOTE_STYLE_FLAG_PRINT_NON_ASCII_STRINGS_IN_HEX,
+                NULL, NULL
+            );
+            add_assoc_stringl(&z_debug_info, "masking_key", escaped_masking_key, escaped_masking_key_length);
+            cat_free(escaped_masking_key);
         }
-        char *escaped_masking_key;
-        size_t escaped_masking_key_length;
-        cat_str_quote_ex(
-            masking_key, CAT_WEBSOCKET_MASKING_KEY_LENGTH,
-            &escaped_masking_key, &escaped_masking_key_length,
-            CAT_STR_QUOTE_STYLE_FLAG_OMIT_LEADING_TRAILING_QUOTES | CAT_STR_QUOTE_STYLE_FLAG_PRINT_NON_ASCII_STRINGS_IN_HEX,
-            NULL, NULL
-        );
-        add_assoc_stringl(&z_debug_info, "masking_key", escaped_masking_key, escaped_masking_key_length);
-        cat_free(escaped_masking_key);
-    } while (0);
+    }
 
     RETURN_DEBUG_INFO_WITH_PROPERTIES(&z_debug_info);
 }
@@ -509,10 +572,6 @@ static PHP_METHOD(Swow_WebSocket_WebSocket, mask)
 
     SWOW_WEBSOCKET_HEADER_MASKING_KEY_CHECK(masking_key, 4);
 
-    if (UNEXPECTED(masking_key == NULL ||
-        memcmp(masking_key, CAT_STRS(CAT_WEBSOCKET_EMPTY_MASKING_KEY)) == 0)) {
-        RETURN_STR_COPY(data);
-    }
     ptr = swow_string_get_readable_space(data, start, &length, 1);
     if (UNEXPECTED(ptr == NULL)) {
         RETURN_THROWS();
@@ -520,8 +579,15 @@ static PHP_METHOD(Swow_WebSocket_WebSocket, mask)
     if (UNEXPECTED(length == 0)) {
         RETURN_EMPTY_STRING();
     }
+    if (UNEXPECTED(masking_key == NULL ||
+        memcmp(ZSTR_VAL(masking_key), CAT_STRL(CAT_WEBSOCKET_EMPTY_MASKING_KEY)) == 0)) {
+        if (start == 0 && (size_t) length == ZSTR_LEN(data)) {
+            RETURN_STR_COPY(data);
+        }
+        RETURN_STRINGL_FAST(ptr, length);
+    }
     masked_data = zend_string_alloc(length, false);
-    cat_websocket_mask_ex(ptr, ZSTR_VAL(masked_data), length, masking_key != NULL ? ZSTR_VAL(masking_key) : NULL, index);
+    cat_websocket_mask_ex(ptr, ZSTR_VAL(masked_data), length, ZSTR_VAL(masking_key), index);
     ZSTR_VAL(masked_data)[length] = '\0';
 
     RETURN_STR(masked_data);
@@ -557,12 +623,19 @@ static PHP_METHOD(Swow_WebSocket_WebSocket, unmask)
     SWOW_WEBSOCKET_HEADER_MASKING_KEY_CHECK(masking_key, 4);
 
     data = swow_buffer_get_from_object(buffer_object);
+    SWOW_BUFFER_CHECK_LOCK(data);
     ptr = (char *) swow_buffer_get_readable_space(data, start, &length, 1);
     if (UNEXPECTED(ptr == NULL)) {
         RETURN_THROWS();
     }
+    if (UNEXPECTED(length == 0 || masking_key == NULL ||
+        memcmp(ZSTR_VAL(masking_key), CAT_STRL(CAT_WEBSOCKET_EMPTY_MASKING_KEY)) == 0)) {
+        return;
+    }
 
-    cat_websocket_unmask_ex(ptr, length, masking_key != NULL ? ZSTR_VAL(masking_key) : NULL, index);
+    swow_buffer_cow(data);
+    ptr = data->buffer.value + start;
+    cat_websocket_unmask_ex(ptr, length, ZSTR_VAL(masking_key), index);
 }
 
 static const zend_function_entry swow_websocket_websocket_methods[] = {
