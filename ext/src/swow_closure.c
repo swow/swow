@@ -570,12 +570,12 @@ static PHP_METHOD(Swow_Closure, __unserialize)
     }
     zval *z_doc_comment = zend_hash_find(data, SWOW_KNOWN_STRING(doc_comment));
     if (z_doc_comment != NULL && Z_TYPE_P(z_doc_comment) != IS_STRING) {
-        zend_argument_value_error(1, "Expected string for key 'doc_comment', got %s", zend_zval_type_name(z_code));
+        zend_argument_value_error(1, "Expected string for key 'doc_comment', got %s", zend_zval_type_name(z_doc_comment));
         RETURN_THROWS();
     }
     zval *z_static_variables = zend_hash_find(data, SWOW_KNOWN_STRING(static_variables));
     if (z_static_variables != NULL && (Z_TYPE_P(z_static_variables) != IS_ARRAY || HT_IS_PACKED(Z_ARR_P(z_static_variables)))) {
-        zend_argument_value_error(1, "Expected assoc array for key 'static_variables', got %s", zend_zval_type_name(z_code));
+        zend_argument_value_error(1, "Expected assoc array for key 'static_variables', got %s", zend_zval_type_name(z_static_variables));
         RETURN_THROWS();
     }
     zval retval;
@@ -643,6 +643,14 @@ static PHP_METHOD(Swow_Closure, __unserialize)
 
     swow_closure_t *this_closure = swow_closure_get_from_object(Z_OBJ_P(ZEND_THIS));
     swow_closure_t *closure = swow_closure_get_from_object(Z_OBJ(retval));
+    /* Only user anonymous closures own a private op_array for doc_comment and
+     * static_variables */
+    if ((doc_comment != NULL || static_variables != NULL) &&
+            UNEXPECTED(!swow_function_is_user_anonymous(&closure->func))) {
+        zend_throw_error(NULL, "Closure is not a user anonymous function");
+        zval_ptr_dtor(&retval);
+        RETURN_THROWS();
+    }
     swow_closure_construct_from_another_closure(this_closure, closure);
     zval_ptr_dtor(&retval);
 
@@ -665,6 +673,12 @@ static PHP_METHOD(Swow_Closure, __unserialize)
         zend_string *key;
         zval *z_val;
         ZEND_HASH_MAP_FOREACH_STR_KEY_VAL(static_variables, key, z_val) {
+            /* a variable name is a string, and an integer key would be passed to
+             * zend_hash_update as a null string */
+            if (UNEXPECTED(key == NULL)) {
+                zend_throw_error(NULL, "Closure static variables must have string keys");
+                RETURN_THROWS();
+            }
             Z_TRY_ADDREF_P(z_val);
             zend_hash_update(this_closure_static_variables, key, z_val);
         } ZEND_HASH_FOREACH_END();
