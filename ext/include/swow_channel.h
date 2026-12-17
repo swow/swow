@@ -39,6 +39,11 @@ typedef struct swow_channel_s {
     zend_object std;
 } swow_channel_t;
 
+typedef enum swow_selector_status_e {
+    SWOW_SELECTOR_STATUS_NONE = 0,
+    SWOW_SELECTOR_STATUS_COMMITTING = 1 << 0,
+} swow_selector_status_t;
+
 typedef struct swow_selector_s {
     /* requests */
     uint32_t size;
@@ -49,6 +54,7 @@ typedef struct swow_selector_s {
     cat_channel_select_event_t last_event;
     zval z_data;
     /* internal */
+    uint32_t status;
     zval z_storage[4];
     zend_object std;
 } swow_selector_t;

@@ -337,7 +337,8 @@ static HashTable *swow_channel_get_gc(zend_object *object, zval **gc_data, int *
 {
     SWOW_CHANNEL_GETTER_INTERNAL(object, s_channel, channel);
 
-    if (channel->length == 0) {
+    /* a channel that never ran its constructor holds no buffers to report */
+    if (UNEXPECTED(!swow_channel_has_constructed(s_channel)) || channel->length == 0) {
         *gc_data = NULL;
         *gc_count = 0;
         return zend_std_get_properties(object);
@@ -359,21 +360,30 @@ static HashTable *swow_channel_get_gc(zend_object *object, zval **gc_data, int *
 static void swow_selector_release_requests(swow_selector_t *selector)
 {
     cat_channel_select_request_t *request;
-    uint32_t n;
-
-    for (n = 0, request = selector->requests; n < selector->count; n++, request++) {
-        zend_object_release(&(swow_channel_get_from_handle(request->channel)->std));
-        if (request->opcode == CAT_CHANNEL_SELECT_EVENT_PUSH) {
-            zval_ptr_dtor((zval *) request->data.common);
-        }
-    }
+    uint32_t n, count = selector->count;
 
     selector->count = 0;
+    for (n = 0, request = selector->requests; n < count; n++, request++) {
+        zend_object *channel_object = &(swow_channel_get_from_handle(request->channel)->std);
+        zval z_tmp;
+        ZVAL_UNDEF(&z_tmp);
+        if (request->opcode == CAT_CHANNEL_SELECT_EVENT_PUSH) {
+            ZVAL_COPY_VALUE(&z_tmp, (zval *) request->data.common);
+            ZVAL_UNDEF((zval *) request->data.common);
+        }
+        zend_object_release(channel_object);
+        zval_ptr_dtor(&z_tmp);
+    }
 }
 
 static void swow_selector_release_response(swow_selector_t *selector)
 {
-    zval_ptr_dtor(&selector->z_data);
+    if (!Z_ISUNDEF(selector->z_data)) {
+        zval z_tmp;
+        ZVAL_COPY_VALUE(&z_tmp, &selector->z_data);
+        ZVAL_UNDEF(&selector->z_data);
+        zval_ptr_dtor(&z_tmp);
+    }
 }
 
 static zend_object *swow_selector_create_object(zend_class_entry *ce)
@@ -385,6 +395,7 @@ static zend_object *swow_selector_create_object(zend_class_entry *ce)
     selector->size = CAT_ARRAY_SIZE(selector->_requests);
     selector->last_event = CAT_CHANNEL_SELECT_EVENT_PUSH;
     ZVAL_NULL(&selector->z_data);
+    selector->status = SWOW_SELECTOR_STATUS_NONE;
 
     return &selector->std;
 }
@@ -411,6 +422,11 @@ static PHP_METHOD_EX(Swow_Selector, add, zend_object *channel_object, zval *z_da
     cat_channel_t *channel = &s_channel->channel;
     cat_channel_select_request_t *requests, *request;
     zval *z_storage, *z_bucket;
+
+    if (UNEXPECTED((selector->status & SWOW_SELECTOR_STATUS_COMMITTING) != 0)) {
+        swow_throw_exception(swow_selector_exception_ce, CAT_EMISUSE, "Selector is already committing");
+        RETURN_THROWS();
+    }
 
     SWOW_CHANNEL_CHECK(s_channel);
 
@@ -507,7 +523,28 @@ static PHP_METHOD(Swow_Selector, commit)
         Z_PARAM_LONG(timeout)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (UNEXPECTED((selector->status & SWOW_SELECTOR_STATUS_COMMITTING) != 0)) {
+        swow_throw_exception(swow_selector_exception_ce, CAT_EMISUSE, "Selector is already committing");
+        RETURN_THROWS();
+    }
+
+    GC_ADDREF(&selector->std);
+    selector->status |= SWOW_SELECTOR_STATUS_COMMITTING;
     response = cat_channel_select(selector->requests, selector->count, timeout);
+
+    bool failed = response == NULL || response->error;
+    cat_errno_t error_code = 0;
+    zend_string *error_message = NULL;
+    if (UNEXPECTED(failed)) {
+        const char *message = cat_get_last_error_message();
+        error_code = cat_get_last_error_code();
+        if (message != NULL) {
+            error_message = zend_string_init(message, strlen(message), false);
+        }
+    } else if (response->opcode == CAT_CHANNEL_SELECT_EVENT_PUSH) {
+        /* Ownership already transferred to the channel before destructors run */
+        ZVAL_UNDEF((zval *) response->data.common);
+    }
 
     /* release the last response */
     swow_selector_release_response(selector);
@@ -534,10 +571,17 @@ static PHP_METHOD(Swow_Selector, commit)
 
     /* reset */
     swow_selector_release_requests(selector);
+    selector->status &= ~SWOW_SELECTOR_STATUS_COMMITTING;
+    OBJ_RELEASE(&selector->std);
 
     /* handle error */
-    if (UNEXPECTED(response == NULL || response->error)) {
-        swow_throw_call_exception_with_last(swow_selector_exception_ce);
+    if (UNEXPECTED(failed)) {
+        if (error_message != NULL) {
+            swow_throw_call_exception(swow_selector_exception_ce, error_code, "%s", ZSTR_VAL(error_message));
+            zend_string_release(error_message);
+        } else {
+            swow_throw_call_exception_with_last(swow_selector_exception_ce);
+        }
         RETURN_THROWS();
     }
 }
