@@ -212,7 +212,7 @@ static CAT_COLD void swow_coroutine_function_handle_exception(void)
         old_exception = EG(exception);
         EG(exception) = NULL;
         ZVAL_OBJ(&param, old_exception);
-        ZVAL_COPY_VALUE(&origin_user_exception_handler, &EG(user_exception_handler));
+        ZVAL_COPY(&origin_user_exception_handler, &EG(user_exception_handler));
         if (call_user_function(CG(function_table), NULL, &origin_user_exception_handler, &retval, 1, &param) == SUCCESS) {
             zval_ptr_dtor(&retval);
             if (EG(exception) != NULL) {
@@ -223,6 +223,7 @@ static CAT_COLD void swow_coroutine_function_handle_exception(void)
         } else {
             EG(exception) = old_exception;
         }
+        zval_ptr_dtor(&origin_user_exception_handler);
     }
 
     if (EG(exception)) {
@@ -328,6 +329,28 @@ static zval *swow_coroutine_function(zval *z_data)
 #ifdef SWOW_COROUTINE_SWAP_OUTPUT_GLOBALS
     swow_output_globals_fast_shutdown();
 #endif
+
+    /* Destroy an unclaimed return value while this coroutine still runs on its
+     * own executor so a destructor that suspends does not run after death */
+    if (UNEXPECTED(Z_TYPE_P(fci.retval) != IS_UNDEF && Z_TYPE_P(fci.retval) != IS_NULL)) {
+        cat_coroutine_t *previous = s_coroutine->coroutine.previous;
+        if (previous == NULL) {
+            previous = CAT_COROUTINE_G(scheduler);
+        }
+        if (previous == NULL || !(previous->flags & SWOW_COROUTINE_FLAG_ACCEPT_ZVAL_DATA)) {
+            zval z_retval;
+            ZVAL_COPY_VALUE(&z_retval, fci.retval);
+            ZVAL_UNDEF(fci.retval);
+            zend_try {
+                zval_ptr_dtor(&z_retval);
+                if (UNEXPECTED(EG(exception) != NULL)) {
+                    swow_coroutine_function_handle_exception();
+                }
+            } zend_catch {
+                swow_coroutine_bailout_handler(s_coroutine);
+            } zend_end_try();
+        }
+    }
 
     /* solve retval */
     if (UNEXPECTED(Z_TYPE_P(fci.retval) != IS_UNDEF && Z_TYPE_P(fci.retval) != IS_NULL)) {
@@ -549,28 +572,48 @@ static void swow_coroutine_main_close(void)
 static void swow_coroutine_main_dtor_object(zend_object *object)
 {
     HashTable *map = SWOW_COROUTINE_G(map);
+    cat_bool_t progress;
 
     ZEND_ASSERT(EG(flags) & EG_FLAGS_OBJECT_STORE_NO_REUSE);
     ZEND_ASSERT(EG(objects_store).top > 1);
 
     CAT_LOG_DEBUG(COROUTINE, "Main Coroutine exited, destruct all coroutines");
 
-    ZEND_HASH_FOREACH_VAL(map, zval *z_coroutine) {
-        zend_object *coroutine_object = Z_OBJ_P(z_coroutine);
-        if (coroutine_object == object) {
-            continue;
-        }
-        /* Real destructor is called at the end of coroutine function,
-         * we always call dtor_obj here to make sure that all coroutines were killed.
-         * And in a special case that when fatal error occurred,
-         * zend_objects_store_mark_destructed() would be called,
-         * this is the PHP kernel in order to prevent more user PHP code
-         * from being executed in the dtor after fatal error,
-         * but it will make our dtors unavailable, so we hooked then error_cb,
-         * and recover the IS_OBJ_DESTRUCTOR_CALLED of main coroutine in error_cb,
-         * then call all dtors of coroutines here. */
-        coroutine_object->handlers->dtor_obj(coroutine_object);
-    } ZEND_HASH_FOREACH_END();
+    do {
+        Bucket *ar_data = map->arData;
+        uint32_t num_used = map->nNumUsed;
+        progress = cat_false;
+        ZEND_HASH_FOREACH_VAL(map, zval *z_coroutine) {
+            zend_object *coroutine_object = Z_OBJ_P(z_coroutine);
+            swow_coroutine_t *s_coroutine;
+            if (coroutine_object == object) {
+                continue;
+            }
+            s_coroutine = swow_coroutine_get_from_object(coroutine_object);
+            if (!swow_coroutine_is_alive(s_coroutine)) {
+                continue;
+            }
+            /* Real destructor is called at the end of coroutine function,
+             * we always call dtor_obj here to make sure that all coroutines were killed.
+             * And in a special case that when fatal error occurred,
+             * zend_objects_store_mark_destructed() would be called,
+             * this is the PHP kernel in order to prevent more user PHP code
+             * from being executed in the dtor after fatal error,
+             * but it will make our dtors unavailable, so we hooked then error_cb,
+             * and recover the IS_OBJ_DESTRUCTOR_CALLED of main coroutine in error_cb,
+             * then call all dtors of coroutines here. */
+            GC_ADDREF(coroutine_object);
+            coroutine_object->handlers->dtor_obj(coroutine_object);
+            bool alive_after = swow_coroutine_is_alive(s_coroutine);
+            OBJ_RELEASE(coroutine_object);
+            if (!alive_after || map->arData != ar_data || map->nNumUsed != num_used) {
+                progress = cat_true;
+            }
+            if (UNEXPECTED(map->arData != ar_data || map->nNumUsed < num_used)) {
+                break;
+            }
+        } ZEND_HASH_FOREACH_END();
+    } while (progress);
 }
 
 SWOW_API swow_coroutine_t *swow_coroutine_create(zval *z_callable)
@@ -1270,19 +1313,33 @@ SWOW_API cat_bool_t swow_coroutine_set_local_var(swow_coroutine_t *s_coroutine, 
 
 SWOW_API cat_bool_t swow_coroutine_eval(swow_coroutine_t *s_coroutine, zend_string *string, zend_long level, zval *return_value)
 {
-    int error;
+    volatile int error = FAILURE;
+    volatile bool bailout = false;
 
     SWOW_COROUTINE_SHOULD_BE_IN_EXECUTING(s_coroutine, cat_true, return cat_false);
 
-    if (s_coroutine != swow_coroutine_get_current() || level != 0) {
+    /* the denial is a single flag, so only the call that set it may clear it:
+     * a nested call on the current coroutine must not clear its caller's */
+    const bool denied = (s_coroutine != swow_coroutine_get_current() || level != 0) && !cat_coroutine_switch_denied();
+    if (denied) {
         cat_coroutine_switch_deny();
     }
 
     SWOW_COROUTINE_EXECUTE_START(s_coroutine, level) {
-        error = zend_eval_stringl(ZSTR_VAL(string), ZSTR_LEN(string), return_value, (char *) "Coroutine::eval()");
+        zend_try {
+            error = zend_eval_stringl(ZSTR_VAL(string), ZSTR_LEN(string), return_value, (char *) "Coroutine::eval()");
+        } zend_catch {
+            bailout = true;
+        } zend_end_try();
     } SWOW_COROUTINE_EXECUTE_END();
 
-    cat_coroutine_switch_allow();
+    if (denied) {
+        cat_coroutine_switch_allow();
+    }
+
+    if (UNEXPECTED(bailout)) {
+        zend_bailout();
+    }
 
     if (UNEXPECTED(error != SUCCESS)) {
         cat_update_last_error(CAT_UNKNOWN, "Eval failed by unknown reason");
@@ -1296,7 +1353,8 @@ SWOW_API cat_bool_t swow_coroutine_call(swow_coroutine_t *s_coroutine, zval *z_c
 {
     zend_fcall_info fci = empty_fcall_info;
     swow_fcall_storage_t fcall;
-    int error = FAILURE;
+    volatile int error = FAILURE;
+    volatile bool bailout = false;
 
     SWOW_COROUTINE_SHOULD_BE_IN_EXECUTING(s_coroutine, cat_true, return cat_false);
 
@@ -1312,15 +1370,27 @@ SWOW_API cat_bool_t swow_coroutine_call(swow_coroutine_t *s_coroutine, zval *z_c
     fci.named_params = NULL;
     fci.retval = return_value;
 
-    if (s_coroutine != swow_coroutine_get_current()) {
+    /* the denial is a single flag, so only the call that set it may clear it */
+    const bool denied = (s_coroutine != swow_coroutine_get_current() || level != 0) && !cat_coroutine_switch_denied();
+    if (denied) {
         cat_coroutine_switch_deny();
     }
 
     SWOW_COROUTINE_EXECUTE_START(s_coroutine, level) {
-        error = zend_call_function(&fci, &fcall.fcc);
+        zend_try {
+            error = zend_call_function(&fci, &fcall.fcc);
+        } zend_catch {
+            bailout = true;
+        } zend_end_try();
     } SWOW_COROUTINE_EXECUTE_END();
 
-    cat_coroutine_switch_allow();
+    if (denied) {
+        cat_coroutine_switch_allow();
+    }
+
+    if (UNEXPECTED(bailout)) {
+        zend_bailout();
+    }
 
     swow_fcall_storage_release(&fcall);
 
@@ -1504,10 +1574,12 @@ SWOW_API cat_bool_t swow_coroutine_kill(swow_coroutine_t *s_coroutine)
 SWOW_API cat_bool_t swow_coroutine_kill_all(void)
 {
     HashTable *map = SWOW_COROUTINE_G(map);
-    cat_bool_t try_again, ret = cat_true;
+    cat_bool_t progress, ret = cat_true;
 
     do {
-        try_again = cat_false;
+        Bucket *ar_data = map->arData;
+        uint32_t num_used = map->nNumUsed;
+        progress = cat_false;
         ZEND_HASH_FOREACH_VAL(map, zval *z_coroutine) {
             swow_coroutine_t *s_coroutine = swow_coroutine_get_from_object(Z_OBJ_P(z_coroutine));
             if (s_coroutine == swow_coroutine_get_current()) {
@@ -1519,10 +1591,15 @@ SWOW_API cat_bool_t swow_coroutine_kill_all(void)
             if (unlikely(!swow_coroutine_kill(s_coroutine))) {
                 CAT_WARN_WITH_LAST(COROUTINE, "Error occurred while killing all coroutines");
                 ret = cat_false;
+                continue;
             }
-            try_again = ret;
+            progress = cat_true;
+            if (UNEXPECTED(map->arData != ar_data || map->nNumUsed < num_used)) {
+                /* Restart iteration when user destructors rehash or resize the map */
+                break;
+            }
         } ZEND_HASH_FOREACH_END();
-    } while (try_again);
+    } while (progress);
 
     return ret;
 }
@@ -2265,7 +2342,12 @@ static PHP_METHOD(Swow_Coroutine, registerDeadlockHandler)
 
     ZVAL_PTR(&z_fcall, &fcall);
     handler = swow_utils_handler_create(&z_fcall);
-    ZEND_ASSERT(handler != NULL);
+    if (UNEXPECTED(handler == NULL)) {
+        if (!EG(exception)) {
+            swow_throw_exception_with_last(swow_coroutine_exception_ce);
+        }
+        RETURN_THROWS();
+    }
 
     swow_utils_handler_push_back_to(handler, &SWOW_COROUTINE_G(deadlock_handlers));
 
@@ -2552,6 +2634,7 @@ static int swow_coroutine_exit_handler(zend_execute_data *execute_data)
         } else {
             z_status = EX_VAR(opline->op1.var);
         }
+        zval *z_free = ((opline->op1_type) & (IS_TMP_VAR | IS_VAR)) ? z_status : NULL;
         if (Z_ISREF_P(z_status)) {
             z_status = Z_REFVAL_P(z_status);
         }
@@ -2565,8 +2648,8 @@ static int swow_coroutine_exit_handler(zend_execute_data *execute_data)
             }
             status = 0;
         }
-        if ((opline->op1_type) & (IS_TMP_VAR | IS_VAR)) {
-            zval_ptr_dtor_nogc(z_status);
+        if (z_free != NULL) {
+            zval_ptr_dtor_nogc(z_free);
         }
     } else {
         status = 0;
@@ -2691,6 +2774,7 @@ typedef struct swow_coroutine_autoload_pending_head_s {
     cat_queue_t queue;
     cat_coroutine_t *coroutine;
     zend_class_entry *ce;
+    uint32_t refcount;
 } swow_coroutine_autoload_head_t;
 
 typedef struct swow_coroutine_autoload_pending_node_s {
@@ -2722,32 +2806,56 @@ static zend_class_entry *swow_coroutine_autoload(zend_string *name, zend_string 
             return NULL;
         }
         cat_queue_node_t *pending_node = &current_coroutine->waiter.node;
+        head->refcount++;
         cat_queue_push_back(&head->queue, pending_node);
         cat_coroutine_yield(NULL, NULL);
         cat_queue_remove(pending_node);
+        zend_class_entry *ce = head->ce;
+        if (--head->refcount == 0) {
+            efree(head);
+        }
         /* @note: only need to add it back once at the exit of the head:
          * zend_hash_add_empty_element(EG(in_autoload), lc_name); */
-        return head->ce;
+        return ce;
     }
-    swow_coroutine_autoload_head_t head;
-    cat_queue_init(&head.queue);
-    head.coroutine = current_coroutine;
-    head.ce = NULL;
+    /* the head is kept off the stack and refcounted so parked waiters can read
+     * ce safely even after the loader leaves or bails out */
+    swow_coroutine_autoload_head_t *head = emalloc(sizeof(*head));
+    cat_queue_init(&head->queue);
+    head->coroutine = current_coroutine;
+    head->ce = NULL;
+    head->refcount = 1;
 
-    zend_hash_add_ptr(SWOW_COROUTINE_G(in_autoload), lc_name, &head);
-    head.ce = original_zend_autoload(name, lc_name);
+    zend_hash_add_ptr(SWOW_COROUTINE_G(in_autoload), lc_name, head);
+    volatile bool bailed_out = false;
+    zend_try {
+        head->ce = original_zend_autoload(name, lc_name);
+    } zend_catch {
+        bailed_out = true;
+    } zend_end_try();
     zend_hash_del(SWOW_COROUTINE_G(in_autoload), lc_name);
 
+    if (UNEXPECTED(bailed_out)) {
+        if (--head->refcount == 0) {
+            efree(head);
+        }
+        zend_bailout();
+    }
+
     cat_coroutine_t *pending_coroutine = NULL;
-    while ((pending_coroutine = cat_queue_front_data(&head.queue, cat_coroutine_t, waiter.node)) != NULL) {
+    while ((pending_coroutine = cat_queue_front_data(&head->queue, cat_coroutine_t, waiter.node)) != NULL) {
         cat_coroutine_schedule(pending_coroutine, COROUTINE, "Autoload");
+    }
+    zend_class_entry *ce = head->ce;
+    if (--head->refcount == 0) {
+        efree(head);
     }
 #if PHP_VERSION_ID < 80600
     zend_hash_add_empty_element(EG(in_autoload), lc_name);
 #else
     zend_hash_add_empty_element(&EG(autoload_current_classnames), lc_name);
 #endif
-    return head.ce;
+    return ce;
 }
 
 zend_result swow_coroutine_module_init(INIT_FUNC_ARGS)
