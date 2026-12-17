@@ -288,8 +288,11 @@ static zend_always_inline bool swow_parse_arg_stringable_expect_buffer_for_readi
             ce->__tostring == swow_buffer_ce->__tostring
         )) {
             swow_buffer_t *s_buffer = swow_buffer_get_from_object(Z_OBJ_P(arg));
+            /* the release below may free the buffer, so take the string first */
+            zend_string *string = zend_string_copy(swow_buffer_get_string_for_reading(s_buffer));
             zend_object_release(&s_buffer->std);
-            ZVAL_STR_COPY(arg, *dest_string = swow_buffer_get_string_for_reading(s_buffer));
+            ZVAL_STR(arg, string);
+            *dest_string = string;
             return true;
         }
         /* use weak to handle stringable object even if we are in strict mode */

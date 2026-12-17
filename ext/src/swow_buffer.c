@@ -133,7 +133,7 @@ static zend_always_inline bool swow_buffer__check_readable_space(const char *typ
         swow_buffer_argument_can_only_be_minus_1_to_refer_to_unlimited_when_it_is_negative_error(vector_arg_num, vector_index, base_arg_num + 1, "length", user_length);
         return false;
     }
-    if (UNEXPECTED(((size_t) (user_start + user_length)) > buffer_length)) {
+    if (UNEXPECTED((size_t) user_length > buffer_length - (size_t) user_start)) {
         swow_buffer_argument_with_x_can_not_be_greater_than_its_y_error(type, vector_arg_num, vector_index, base_arg_num + 1, "length", user_length, "start", user_start, "length", buffer_length);
         return false;
     }
@@ -169,7 +169,7 @@ static zend_always_inline bool swow_buffer__check_writable_space(size_t buffer_s
         swow_buffer_argument_can_not_be_zero_error(vector_arg_num, vector_index, base_arg_num + 1, "size");
         return false;
     }
-    if (UNEXPECTED(((size_t) (user_offset + user_size)) > buffer_size)) {
+    if (UNEXPECTED((size_t) user_size > buffer_size - (size_t) user_offset)) {
         swow_buffer_argument_with_x_can_not_be_greater_than_its_y_error("buffer", vector_arg_num, vector_index, base_arg_num + 1, "size", user_size, "offset", user_offset, "size", buffer_size);
         return false;
     }
@@ -285,6 +285,8 @@ SWOW_API void swow_buffer_cow(swow_buffer_t *s_buffer)
         zend_string *string = swow_buffer_get_string_from_handle(&s_buffer->buffer);
         if (GC_REFCOUNT(string) != 1 || ZSTR_IS_INTERNED(string) || (GC_FLAGS(string) & IS_STR_PERSISTENT)) {
             swow_buffer_separate(s_buffer);
+        } else {
+            zend_string_forget_hash_val(string);
         }
     }
 }
@@ -312,6 +314,7 @@ static PHP_METHOD(Swow_Buffer, alignSize)
 static PHP_METHOD_EX(Swow_Buffer, create)
 {
     SWOW_BUFFER_GETTER(s_buffer, buffer);
+    SWOW_BUFFER_CHECK_LOCK(s_buffer);
     zend_long size;
     cat_bool_t ret;
 
@@ -436,7 +439,10 @@ static PHP_METHOD(Swow_Buffer, realloc)
         RETURN_THROWS();
     }
 
-    (void) cat_buffer_realloc(buffer, size);
+    if (UNEXPECTED(!cat_buffer_realloc(buffer, size))) {
+        swow_throw_exception_with_last(swow_buffer_exception_ce);
+        RETURN_THROWS();
+    }
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_Buffer_extend, 0, 0, IS_VOID, 0)
@@ -448,6 +454,7 @@ static PHP_METHOD(Swow_Buffer, extend)
     SWOW_BUFFER_GETTER(s_buffer, buffer);
     SWOW_BUFFER_CHECK_LOCK(s_buffer);
     zend_long recommend_size = 0;
+    size_t target_size;
 
     ZEND_PARSE_PARAMETERS_START(0, 1)
         Z_PARAM_OPTIONAL
@@ -455,14 +462,28 @@ static PHP_METHOD(Swow_Buffer, extend)
     ZEND_PARSE_PARAMETERS_END();
 
     if (recommend_size == 0) {
-        recommend_size = buffer->size + buffer->size;
-    }
-    if (UNEXPECTED(recommend_size < 0 || (size_t) recommend_size <= buffer->size)) {
-        zend_argument_value_error(1, "must be greater than current buffer size");
-        RETURN_THROWS();
+        if (UNEXPECTED(buffer->size == 0)) {
+            zend_argument_value_error(1, "must be greater than current buffer size");
+            RETURN_THROWS();
+        }
+        if (UNEXPECTED(buffer->size > SIZE_MAX / 2)) {
+            cat_update_last_error(CAT_EOVERFLOW, "Buffer size overflow");
+            swow_throw_exception_with_last(swow_buffer_exception_ce);
+            RETURN_THROWS();
+        }
+        target_size = buffer->size * 2;
+    } else {
+        if (UNEXPECTED(recommend_size < 0 || (size_t) recommend_size <= buffer->size)) {
+            zend_argument_value_error(1, "must be greater than current buffer size");
+            RETURN_THROWS();
+        }
+        target_size = (size_t) recommend_size;
     }
 
-    (void) cat_buffer_extend(buffer, recommend_size);
+    if (UNEXPECTED(!cat_buffer_extend(buffer, target_size))) {
+        swow_throw_exception_with_last(swow_buffer_exception_ce);
+        RETURN_THROWS();
+    }
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_Buffer_prepare, 0, 1, IS_VOID, 0)
@@ -484,7 +505,10 @@ static PHP_METHOD(Swow_Buffer, prepare)
         RETURN_THROWS();
     }
 
-    (void) cat_buffer_prepare(buffer, append_length);
+    if (UNEXPECTED(!cat_buffer_prepare(buffer, append_length))) {
+        swow_throw_exception_with_last(swow_buffer_exception_ce);
+        RETURN_THROWS();
+    }
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_Buffer_mallocTrim, 0, 0, IS_VOID, 0)
@@ -539,7 +563,7 @@ static PHP_METHOD_EX(Swow_Buffer, _write, const bool append)
     SWOW_BUFFER_GETTER(s_buffer, buffer);
     SWOW_BUFFER_CHECK_LOCK(s_buffer);
     zend_string *string;
-    zend_long offset = append ? buffer->length : 0;
+    zend_long offset = 0;
     zend_long start = 0;
     zend_long length = -1;
     const char *ptr;
@@ -554,6 +578,12 @@ static PHP_METHOD_EX(Swow_Buffer, _write, const bool append)
         Z_PARAM_LONG(start)
         Z_PARAM_LONG(length)
     ZEND_PARSE_PARAMETERS_END();
+
+    /* Re-check lock and buffer length because __toString() may mutate this buffer */
+    SWOW_BUFFER_CHECK_LOCK(s_buffer);
+    if (append) {
+        offset = buffer->length;
+    }
 
     ptr = swow_string_get_readable_space(string, start, &length, append ? 1 : 2);
 
@@ -587,7 +617,10 @@ static PHP_METHOD_EX(Swow_Buffer, _write, const bool append)
          * if we just write to offset which is not the end of buffer,
          * it maybe better that only copy the data that doesn't change. */
         swow_buffer_cow(s_buffer);
-        (void) cat_buffer_write(buffer, offset, ptr, length);
+        if (UNEXPECTED(!cat_buffer_write(buffer, offset, ptr, length))) {
+            swow_throw_exception_with_last(swow_buffer_exception_ce);
+            RETURN_THROWS();
+        }
     }
 
     RETURN_LONG(length);
@@ -901,6 +934,7 @@ ZEND_END_ARG_INFO()
 static PHP_METHOD(Swow_Buffer, __unserialize)
 {
     SWOW_BUFFER_GETTER(s_buffer, buffer);
+    SWOW_BUFFER_CHECK_LOCK(s_buffer);
     HashTable *data;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -917,8 +951,9 @@ static PHP_METHOD(Swow_Buffer, __unserialize)
         RETURN_THROWS();
     }
 
-    zend_string *string = Z_STR_P(z_value);
-    buffer->value = ZSTR_VAL(zend_string_copy(string));
+    zend_string *string = zend_string_copy(Z_STR_P(z_value));
+    swow_buffer_close(s_buffer);
+    buffer->value = ZSTR_VAL(string);
     buffer->size = buffer->length = ZSTR_LEN(string);
 }
 
@@ -1032,9 +1067,7 @@ static char *swow_buffer_realloc_standard(char *old_value, size_t new_size)
         new_string = zend_string_alloc(new_size, false);
         if (old_string != NULL) {
             memcpy(ZSTR_VAL(new_string), ZSTR_VAL(old_string), new_length);
-            if (!ZSTR_IS_INTERNED(old_string)) {
-                GC_DELREF(old_string);
-            }
+            zend_string_release(old_string);
         }
     }
     ZSTR_VAL(new_string)[ZSTR_LEN(new_string) = new_length] = '\0';
