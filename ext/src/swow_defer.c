@@ -34,14 +34,28 @@ SWOW_API cat_bool_t swow_defer(zval *z_callable)
 
     /* check callable and fetch the fcc */
     do {
-        char *error;
-        if (!zend_is_callable_ex(z_callable, NULL, 0, NULL, &task->fcc, &error)) {
-            cat_update_last_error(CAT_EMISUSE, "Defer task must be callable, %s", error);
-            efree(error);
+        char *error = NULL;
+        bool is_callable = zend_is_callable_ex(z_callable, NULL, 0, NULL, &task->fcc, &error);
+        if (UNEXPECTED(!is_callable || EG(exception) != NULL)) {
+            cat_update_last_error(CAT_EMISUSE, "Defer task must be callable, %s", error != NULL ? error : "unknown");
+            if (error != NULL) {
+                efree(error);
+            }
+            if (is_callable) {
+                zend_release_fcall_info_cache(&task->fcc);
+            }
             efree(task);
             return cat_false;
         }
-        efree(error);
+        if (error != NULL) {
+            efree(error);
+        }
+        if (UNEXPECTED(task->fcc.function_handler == &EG(trampoline))) {
+            zend_function *copy = (zend_function *) emalloc(sizeof(zend_function));
+            memcpy(copy, task->fcc.function_handler, sizeof(zend_function));
+            task->fcc.function_handler->common.function_name = NULL;
+            task->fcc.function_handler = copy;
+        }
     } while (0);
     /* copy callable (addref) */
     ZVAL_COPY(&task->z_callable, z_callable);
@@ -54,15 +68,37 @@ SWOW_API cat_bool_t swow_defer(zval *z_callable)
 
         ZEND_ASSERT(symbol_table && "A symbol table should always be available here");
 
-        z_defer = zend_hash_find(symbol_table, SWOW_KNOWN_STRING(defer_magic_name));
+        for (;;) {
+            z_defer = zend_hash_find(symbol_table, SWOW_KNOWN_STRING(defer_magic_name));
+            if (z_defer != NULL && Z_TYPE_P(z_defer) == IS_INDIRECT) {
+                z_defer = Z_INDIRECT_P(z_defer);
+                if (Z_TYPE_P(z_defer) == IS_UNDEF) {
+                    z_defer = NULL;
+                }
+            }
+            if (z_defer == NULL ||
+                (Z_TYPE_P(z_defer) == IS_OBJECT &&
+                 instanceof_function(Z_OBJCE_P(z_defer), swow_defer_ce))
+            ) {
+                break;
+            }
+            /* Remove tampered or reference entries first so typed property
+             * references are detached cleanly and destructors run beforehand */
+            zend_hash_del_ind(symbol_table, SWOW_KNOWN_STRING(defer_magic_name));
+            if (UNEXPECTED(EG(exception))) {
+                zend_release_fcall_info_cache(&task->fcc);
+                zval_ptr_dtor(&task->z_callable);
+                efree(task);
+                return cat_false;
+            }
+        }
         if (z_defer == NULL) {
             zend_object *defer = swow_object_create(swow_defer_ce);
-            zval z_defer;
-            ZVAL_OBJ(&z_defer, defer);
-            zend_set_local_var(SWOW_KNOWN_STRING(defer_magic_name), &z_defer, true);
+            zval z_new_defer;
+            ZVAL_OBJ(&z_new_defer, defer);
+            zend_hash_update_ind(symbol_table, SWOW_KNOWN_STRING(defer_magic_name), &z_new_defer);
             s_defer = swow_defer_get_from_object(defer);
         } else {
-            ZEND_ASSERT(Z_TYPE_P(z_defer) == IS_OBJECT && instanceof_function(Z_OBJCE_P(z_defer), swow_defer_ce));
             s_defer = swow_defer_get_from_object(Z_OBJ_P(z_defer));
         }
         cat_queue_push_back(&s_defer->tasks, &task->node);
@@ -88,6 +124,7 @@ SWOW_API void swow_defer_do_tasks(swow_defer_t *s_defer)
         fci.named_params = NULL;
         fci.retval = &retval;
         (void) swow_call_function_anyway(&fci, &task->fcc);
+        zend_release_fcall_info_cache(&task->fcc);
         zval_ptr_dtor(&retval);
         zval_ptr_dtor(&task->z_callable);
         efree(task);
@@ -98,8 +135,17 @@ SWOW_API void swow_defer_do_main_tasks(void)
 {
     zval *z_defer = zend_hash_find_known_hash(&EG(symbol_table), SWOW_KNOWN_STRING(defer_magic_name));
     if (z_defer != NULL) {
-        swow_defer_t *s_defer = swow_defer_get_from_object(Z_OBJ_P(z_defer));
-        swow_defer_do_tasks(s_defer);
+        if (Z_TYPE_P(z_defer) == IS_INDIRECT) {
+            z_defer = Z_INDIRECT_P(z_defer);
+        }
+        ZVAL_DEREF(z_defer);
+        if (EXPECTED(Z_TYPE_P(z_defer) == IS_OBJECT &&
+                     instanceof_function(Z_OBJCE_P(z_defer), swow_defer_ce))) {
+            swow_defer_t *s_defer = swow_defer_get_from_object(Z_OBJ_P(z_defer));
+            GC_ADDREF(&s_defer->std);
+            swow_defer_do_tasks(s_defer);
+            OBJ_RELEASE(&s_defer->std);
+        }
     }
 }
 
@@ -117,6 +163,37 @@ static void swow_defer_dtor_object(zend_object *object)
     swow_defer_t *s_defer = swow_defer_get_from_object(object);
 
     swow_defer_do_tasks(s_defer);
+}
+
+static void swow_defer_free_object(zend_object *object)
+{
+    swow_defer_t *s_defer = swow_defer_get_from_object(object);
+    swow_defer_task_t *task;
+
+    while ((task = cat_queue_back_data(&s_defer->tasks, swow_defer_task_t, node))) {
+        zval z_callable;
+        cat_queue_remove(&task->node);
+        zend_release_fcall_info_cache(&task->fcc);
+        ZVAL_COPY_VALUE(&z_callable, &task->z_callable);
+        efree(task);
+        zval_ptr_dtor(&z_callable);
+    }
+
+    zend_object_std_dtor(&s_defer->std);
+}
+
+static HashTable *swow_defer_get_gc(zend_object *object, zval **gc_data, int *gc_count)
+{
+    swow_defer_t *s_defer = swow_defer_get_from_object(object);
+    zend_get_gc_buffer *gc_buffer = zend_get_gc_buffer_create();
+
+    CAT_QUEUE_FOREACH_DATA_START(&s_defer->tasks, swow_defer_task_t, node, task) {
+        zend_get_gc_buffer_add_zval(gc_buffer, &task->z_callable);
+    } CAT_QUEUE_FOREACH_DATA_END();
+
+    zend_get_gc_buffer_use(gc_buffer, gc_data, gc_count);
+
+    return zend_std_get_properties(object);
 }
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Swow_Defer___construct, 0, 0, 0)
@@ -152,7 +229,9 @@ static PHP_FUNCTION(Swow_defer)
     ret = swow_defer(z_task);
 
     if (UNEXPECTED(!ret)) {
-        zend_throw_error(NULL, "%s", cat_get_last_error_message());
+        if (!EG(exception)) {
+            zend_throw_error(NULL, "%s", cat_get_last_error_message());
+        }
         RETURN_THROWS();
     }
 }
@@ -170,12 +249,12 @@ zend_result swow_defer_module_init(INIT_FUNC_ARGS)
         "Swow\\Defer", NULL, swow_defer_methods,
         &swow_defer_handlers, NULL,
         cat_false, cat_false,
-        swow_defer_create_object, NULL,
+        swow_defer_create_object, swow_defer_free_object,
         offsetof(swow_defer_t, std)
     );
     swow_defer_ce->ce_flags |= ZEND_ACC_FINAL;
-    /* we do not need get_gc because we never expose defer object to user */
     swow_defer_handlers.dtor_obj = swow_defer_dtor_object;
+    swow_defer_handlers.get_gc = swow_defer_get_gc;
 
     if (zend_register_functions(NULL, swow_defer_functions, NULL, type) != SUCCESS) {
         return FAILURE;
