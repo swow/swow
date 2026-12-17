@@ -18,6 +18,42 @@
 
 #include "swow_sync.h"
 
+#if PHP_VERSION_ID < 80300
+static int (*swow_orig_gc_collect_cycles)(void) = NULL;
+# ifdef ZTS
+static TSRM_TLS uint32_t swow_gc_collect_depth = 0;
+# else
+static uint32_t swow_gc_collect_depth = 0;
+# endif
+
+static int swow_sync_gc_collect_cycles(void)
+{
+    int ret;
+
+    swow_gc_collect_depth++;
+    zend_try {
+        ret = swow_orig_gc_collect_cycles();
+    } zend_catch {
+        swow_gc_collect_depth--;
+        zend_bailout();
+    } zend_end_try();
+    swow_gc_collect_depth--;
+
+    return ret;
+}
+#endif
+
+static zend_always_inline bool swow_sync_gc_is_active(void)
+{
+#if PHP_VERSION_ID >= 80300
+    zend_gc_status gc_status;
+    zend_gc_get_status(&gc_status);
+    return gc_status.active;
+#else
+    return swow_gc_collect_depth > 0;
+#endif
+}
+
 #include "cat_time.h"
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Swow_Sync_waitAll, 0, 0, IS_VOID, 0)
@@ -59,10 +95,67 @@ static zend_object *swow_sync_wait_reference_create_object(zend_class_entry *ce)
 {
     swow_sync_wait_reference_t *s_wr = swow_object_alloc(swow_sync_wait_reference_t, ce, swow_sync_wait_reference_handlers);
 
-    s_wr->s_coroutine = NULL;
-    s_wr->done = cat_false;
+    s_wr->waiter = NULL;
 
     return &s_wr->std;
+}
+
+static void swow_sync_wait_reference_defer_wake(cat_event_loop_defer_task_t *task, cat_data_t *data)
+{
+    swow_coroutine_t *s_coroutine = (swow_coroutine_t *) data;
+
+    if (s_coroutine->coroutine.state == CAT_COROUTINE_STATE_WAITING) {
+        swow_coroutine_schedule(s_coroutine, SYNC, "WaitReference");
+    } else {
+        (void) cat_event_loop_defer_task_close(task);
+    }
+    swow_coroutine_close(s_coroutine);
+}
+
+static void swow_sync_wait_reference_wake(swow_sync_wait_reference_t *s_wr)
+{
+    swow_sync_wait_reference_waiter_t *waiter = s_wr->waiter;
+
+    if (waiter == NULL) {
+        return;
+    }
+
+    s_wr->waiter = NULL;
+    waiter->s_wr = NULL;
+    waiter->done = cat_true;
+
+    if (UNEXPECTED(swow_sync_gc_is_active() || cat_coroutine_switch_denied())) {
+        /* Defer coroutine resumption while GC runs or switches are denied */
+        GC_ADDREF(&waiter->s_coroutine->std);
+        waiter->defer_task = cat_event_loop_defer_task_create(
+            swow_sync_wait_reference_defer_wake,
+            waiter->s_coroutine
+        );
+        return;
+    }
+
+    swow_coroutine_schedule(waiter->s_coroutine, SYNC, "WaitReference");
+}
+
+static void swow_sync_wait_reference_dtor_object(zend_object *object)
+{
+    swow_sync_wait_reference_t *s_wr = swow_sync_wait_reference_get_from_object(object);
+
+    zend_objects_destroy_object(object);
+
+    /* Release any parked waiter even if a subclass omits parent::__destruct() */
+    swow_sync_wait_reference_wake(s_wr);
+}
+
+static void swow_sync_wait_reference_free_object(zend_object *object)
+{
+    swow_sync_wait_reference_t *s_wr = swow_sync_wait_reference_get_from_object(object);
+
+    if (UNEXPECTED(s_wr->waiter != NULL)) {
+        s_wr->waiter->s_wr = NULL;
+        s_wr->waiter = NULL;
+    }
+    zend_object_std_dtor(&s_wr->std);
 }
 
 static zend_object *swow_sync_wait_group_create_object(zend_class_entry *ce)
@@ -94,7 +187,7 @@ static PHP_METHOD(Swow_Sync_WaitReference, wait)
     ZEND_PARSE_PARAMETERS_END();
 
     s_wr = swow_sync_wait_reference_get_from_object(wr);
-    if (UNEXPECTED(s_wr->s_coroutine != NULL)) {
+    if (UNEXPECTED(s_wr->waiter != NULL)) {
         zend_throw_error(NULL, "WaitReference can not be reused before previous wait has returned");
         RETURN_THROWS();
     }
@@ -115,7 +208,13 @@ static PHP_METHOD(Swow_Sync_WaitReference, wait)
         return;
     }
 
-    s_wr->s_coroutine = swow_coroutine_get_current();
+    swow_sync_wait_reference_waiter_t waiter = {
+        .s_wr = s_wr,
+        .s_coroutine = swow_coroutine_get_current(),
+        .defer_task = NULL,
+        .done = cat_false,
+    };
+    s_wr->waiter = &waiter;
     /* A signal ends the wait so that the handler is not held back, and the
      * caller cannot wait again: the reference was released above. Stay in the
      * wait instead, and take the interrupt out of the timeout it shares */
@@ -124,14 +223,26 @@ static PHP_METHOD(Swow_Sync_WaitReference, wait)
             ret = cat_time_wait_ex(timeout, CAT_TIME_FLAG_INTERRUPTIBLE);
         } while (!ret && cat_get_last_error_code() == CAT_EINTR);
     } CAT_TIME_WAIT_END(timeout);
-    s_wr->s_coroutine = NULL;
+    if (waiter.s_wr != NULL) {
+        waiter.s_wr->waiter = NULL;
+        waiter.s_wr = NULL;
+    }
+    if (waiter.defer_task != NULL) {
+        if (!cat_event_loop_defer_task_close(waiter.defer_task)) {
+            swow_coroutine_close(waiter.s_coroutine);
+        }
+        waiter.defer_task = NULL;
+    }
 
-    if (UNEXPECTED(!ret)) {
-        swow_throw_exception_with_last_as_reason(swow_sync_exception_ce, "WaitReference waiting for completion failed");
+    if (UNEXPECTED(!waiter.done)) {
+        if (UNEXPECTED(!ret)) {
+            swow_throw_exception_with_last_as_reason(swow_sync_exception_ce, "WaitReference waiting for completion failed");
+        } else {
+            swow_throw_exception(swow_sync_exception_ce, CAT_ECANCELED, "WaitReference waiting has been canceled");
+        }
         RETURN_THROWS();
     }
-    if (UNEXPECTED(!s_wr->done)) {
-        swow_throw_exception(swow_sync_exception_ce, CAT_ECANCELED, "WaitReference waiting has been canceled");
+    if (UNEXPECTED(EG(exception) != NULL)) {
         RETURN_THROWS();
     }
 }
@@ -143,14 +254,7 @@ ZEND_END_ARG_INFO()
 
 static PHP_METHOD(Swow_Sync_WaitReference, __destruct)
 {
-    swow_sync_wait_reference_t *s_wr = getThisWR();
-
-    if (s_wr->s_coroutine != NULL) {
-        s_wr->done = cat_true;
-        if (UNEXPECTED(!swow_coroutine_resume(s_wr->s_coroutine, NULL, NULL))) {
-            CAT_CORE_ERROR(SYNC, "Resume waiting coroutine failed, reason: %s", cat_get_last_error_message());
-        }
-    }
+    swow_sync_wait_reference_wake(getThisWR());
 }
 
 static const zend_function_entry swow_sync_wait_reference_methods[] = {
@@ -240,9 +344,10 @@ zend_result swow_sync_module_init(INIT_FUNC_ARGS)
         "Swow\\Sync\\WaitReference", NULL, swow_sync_wait_reference_methods,
         &swow_sync_wait_reference_handlers, NULL,
         cat_false, cat_false,
-        swow_sync_wait_reference_create_object, NULL,
+        swow_sync_wait_reference_create_object, swow_sync_wait_reference_free_object,
         offsetof(swow_sync_wait_reference_t, std)
     );
+    swow_sync_wait_reference_handlers.dtor_obj = swow_sync_wait_reference_dtor_object;
     swow_sync_wait_group_ce = swow_register_internal_class(
         "Swow\\Sync\\WaitGroup", NULL, swow_sync_wait_group_methods,
         &swow_sync_wait_group_handlers, NULL,
@@ -255,5 +360,23 @@ zend_result swow_sync_module_init(INIT_FUNC_ARGS)
         "Swow\\SyncException", swow_exception_ce, NULL, NULL, NULL, cat_true, cat_true, NULL, NULL, 0
     );
 
+#if PHP_VERSION_ID < 80300
+    if (gc_collect_cycles != swow_sync_gc_collect_cycles) {
+        swow_orig_gc_collect_cycles = gc_collect_cycles;
+        gc_collect_cycles = swow_sync_gc_collect_cycles;
+    }
+#endif
+
+    return SUCCESS;
+}
+
+zend_result swow_sync_module_shutdown(SHUTDOWN_FUNC_ARGS)
+{
+#if PHP_VERSION_ID < 80300
+    if (gc_collect_cycles == swow_sync_gc_collect_cycles && swow_orig_gc_collect_cycles != NULL) {
+        gc_collect_cycles = swow_orig_gc_collect_cycles;
+        swow_orig_gc_collect_cycles = NULL;
+    }
+#endif
     return SUCCESS;
 }

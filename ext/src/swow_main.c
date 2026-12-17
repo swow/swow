@@ -350,6 +350,7 @@ PHP_MSHUTDOWN_FUNCTION(swow)
         swow_stream_module_shutdown,
         swow_socket_module_shutdown,
         swow_event_module_shutdown,
+        swow_sync_module_shutdown,
         swow_coroutine_module_shutdown,
 #ifdef ZTS
         swow_thread_module_shutdown,

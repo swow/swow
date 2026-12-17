@@ -12,7 +12,7 @@ use Swow\Coroutine;
 use Swow\Sync\WaitGroup;
 
 $wg = new WaitGroup();
-$tick = max(5, measure_timer_precision() * 2);
+$tick = max(USE_VALGRIND ? 20 : 5, measure_timer_precision() * 2);
 $wg->add($n = 10);
 while ($n--) {
     Coroutine::run(static function () use ($wg, $n, $tick): void {

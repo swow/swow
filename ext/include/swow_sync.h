@@ -25,6 +25,7 @@ extern "C" {
 #include "swow.h"
 #include "swow_coroutine.h"
 
+#include "cat_event.h"
 #include "cat_sync.h"
 
 extern SWOW_API zend_class_entry *swow_sync_wait_reference_ce;
@@ -35,11 +36,19 @@ extern SWOW_API zend_object_handlers swow_sync_wait_group_handlers;
 
 extern SWOW_API zend_class_entry *swow_sync_exception_ce;
 
-typedef struct swow_sync_wait_reference_s {
+typedef struct swow_sync_wait_reference_s swow_sync_wait_reference_t;
+
+typedef struct swow_sync_wait_reference_waiter_s {
+    swow_sync_wait_reference_t *s_wr;
     swow_coroutine_t *s_coroutine;
+    cat_event_loop_defer_task_t *defer_task;
     cat_bool_t done;
+} swow_sync_wait_reference_waiter_t;
+
+struct swow_sync_wait_reference_s {
+    swow_sync_wait_reference_waiter_t *waiter;
     zend_object std;
-} swow_sync_wait_reference_t;
+};
 
 typedef struct swow_sync_wait_group_s {
     cat_sync_wait_group_t wg;
@@ -49,6 +58,7 @@ typedef struct swow_sync_wait_group_s {
 /* loader */
 
 zend_result swow_sync_module_init(INIT_FUNC_ARGS);
+zend_result swow_sync_module_shutdown(SHUTDOWN_FUNC_ARGS);
 
 /* helper*/
 
