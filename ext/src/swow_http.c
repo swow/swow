@@ -176,11 +176,18 @@ static PHP_METHOD(Swow_Http_Parser, execute)
     ret = cat_http_parser_execute(parser, ptr, length);
 
     if (UNEXPECTED(!ret)) {
+        s_parser->data_offset = 0;
         swow_throw_exception_with_last(swow_http_parser_exception_ce);
         RETURN_THROWS();
     }
 
-    s_parser->data_offset = parser->data - ZSTR_VAL(string);
+    /* Only data events update parser->data for the current buffer; non-data
+     * events may still hold a pointer from an earlier chunk */
+    if ((parser->event & CAT_HTTP_PARSER_EVENT_FLAG_DATA) && parser->data != NULL) {
+        s_parser->data_offset = parser->data - ZSTR_VAL(string);
+    } else {
+        s_parser->data_offset = 0;
+    }
 
     RETURN_LONG(parser->parsed_length);
 }
@@ -249,7 +256,7 @@ static PHP_METHOD(Swow_Http_Parser, getDataLength)
 
     ZEND_PARSE_PARAMETERS_NONE();
 
-    RETURN_LONG(parser->data_length);
+    RETURN_LONG((parser->event & CAT_HTTP_PARSER_EVENT_FLAG_DATA) ? parser->data_length : 0);
 }
 
 #define arginfo_class_Swow_Http_Parser_getParsedLength arginfo_class_Swow_Http_Parser_getType
@@ -418,6 +425,7 @@ static PHP_METHOD(Swow_Http_Parser, finish)
     ZEND_PARSE_PARAMETERS_NONE();
 
     ret = cat_http_parser_finish(parser);
+    s_parser->data_offset = 0;
 
     if (UNEXPECTED(!ret)) {
         swow_throw_exception_with_last(swow_http_parser_exception_ce);
