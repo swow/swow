@@ -227,7 +227,13 @@ static ssize_t swow_sockets_recv(php_socket *sock, char *buffer, size_t length, 
     timeout = swow_sockets_timeout(sock, SO_RCVTIMEO);
     start = cat_time_msec();
     for (;;) {
+#ifdef __sun
+        int saved_flags = swow_stream_fd_nonblock_begin(fd);
         ssize_t n = recv(fd, buffer + received, length - received, try_flags);
+        swow_stream_fd_nonblock_end(fd, saved_flags);
+#else
+        ssize_t n = recv(fd, buffer + received, length - received, try_flags);
+#endif
         if (n > 0) {
             received += (size_t) n;
             /* MSG_WAITALL gathers the whole length, or stops at the end of the stream, an
@@ -283,7 +289,13 @@ static ssize_t swow_sockets_send(php_socket *sock, const char *buffer, size_t le
         if (limit > 0 && piece > limit) {
             piece = limit;
         }
+#ifdef __sun
+        int saved_flags = swow_stream_fd_nonblock_begin(fd);
         ssize_t n = send(fd, buffer + sent, piece, flags | MSG_DONTWAIT);
+        swow_stream_fd_nonblock_end(fd, saved_flags);
+#else
+        ssize_t n = send(fd, buffer + sent, piece, flags | MSG_DONTWAIT);
+#endif
         if (n >= 0) {
             sent += (size_t) n;
             if (sent == length || type != SOCK_STREAM) {
@@ -338,7 +350,17 @@ static int swow_sockets_read_line(php_socket *sock, char *buffer, size_t maxlen)
         }
         if (n < maxlen) {
         _retry_recv:
+#ifdef __sun
+            if (!nonblock) {
+                int saved_flags = swow_stream_fd_nonblock_begin(sock->bsd_socket);
+                m = (int) recv(sock->bsd_socket, (void *) t, 1, MSG_DONTWAIT);
+                swow_stream_fd_nonblock_end(sock->bsd_socket, saved_flags);
+            } else {
+                m = (int) recv(sock->bsd_socket, (void *) t, 1, 0);
+            }
+#else
             m = (int) recv(sock->bsd_socket, (void *) t, 1, nonblock ? 0 : MSG_DONTWAIT);
+#endif
             if (m < 0 && !nonblock && (errno == EAGAIN || errno == EWOULDBLOCK)) {
                 php_socket_t fd = sock->bsd_socket;
                 if (swow_sockets_wait_timeout(sock, POLLIN, CAT_TIMEOUT_FOREVER) < 0) {

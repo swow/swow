@@ -2188,6 +2188,15 @@ static ssize_t swow_stream_native_socket_read(php_stream *stream, char *buffer, 
 #endif
             }
         }
+#ifdef __sun
+        php_socket_t fd = sock->socket;
+        int saved_flags = swow_stream_fd_nonblock_begin(fd);
+        ssize_t ret = swow_stream_native_socket_original(stream)->read(stream, buffer, size);
+        if (sock->socket == fd && sock->is_blocked) {
+            swow_stream_fd_nonblock_end(fd, saved_flags);
+        }
+        return ret;
+#endif
     }
 
     return swow_stream_native_socket_original(stream)->read(stream, buffer, size);
@@ -2209,6 +2218,28 @@ SWOW_API size_t swow_stream_fd_send_limit(php_socket_t fd)
 #endif
     return 0;
 }
+
+#ifdef __sun
+SWOW_API int swow_stream_fd_nonblock_begin(php_socket_t fd)
+{
+    int flags = fcntl(fd, F_GETFL);
+    if (flags != -1 && !(flags & O_NONBLOCK)) {
+        if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            return flags;
+        }
+    }
+    return -1;
+}
+
+SWOW_API void swow_stream_fd_nonblock_end(php_socket_t fd, int saved_flags)
+{
+    if (saved_flags != -1) {
+        int error = errno;
+        (void) fcntl(fd, F_SETFL, saved_flags);
+        errno = error;
+    }
+}
+#endif
 
 /* A whole day keeps PHP's poll() timeout in the range of an int of milliseconds */
 #define SWOW_STREAM_NATIVE_SOCKET_UNLIMITED_SEND_TIMEOUT (60 * 60 * 24)
@@ -2255,7 +2286,16 @@ static ssize_t swow_stream_native_socket_write(php_stream *stream, const char *b
             sock->timeout.tv_usec = 0;
         }
     }
+#ifdef __sun
+    php_socket_t fd = sock->socket;
+    int saved_flags = swow_stream_fd_nonblock_begin(fd);
+#endif
     ret = original->write(stream, buffer, length);
+#ifdef __sun
+    if (sock->socket == fd && sock->is_blocked) {
+        swow_stream_fd_nonblock_end(fd, saved_flags);
+    }
+#endif
     sock->timeout = timeout;
 
     return ret;
@@ -2302,6 +2342,17 @@ static int swow_stream_native_socket_set_option(php_stream *stream, int option, 
                     return PHP_STREAM_OPTION_RETURN_OK;
                 }
             }
+#ifdef __sun
+            if (sock->is_blocked) {
+                php_socket_t fd = sock->socket;
+                int saved_flags = swow_stream_fd_nonblock_begin(fd);
+                int ret = original->set_option(stream, option, value, ptrparam);
+                if (sock->socket == fd && sock->is_blocked) {
+                    swow_stream_fd_nonblock_end(fd, saved_flags);
+                }
+                return ret;
+            }
+#endif
             break;
         }
         case PHP_STREAM_OPTION_XPORT_API: {

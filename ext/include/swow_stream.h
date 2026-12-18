@@ -107,6 +107,11 @@ SWOW_API void swow_stream_fd_poll_end(php_socket_t fd);
 SWOW_API void swow_stream_fd_closing(php_socket_t fd);
 /* The size that a send() on fd queues for sure after POLLOUT, 0 when the whole write does */
 SWOW_API size_t swow_stream_fd_send_limit(php_socket_t fd);
+#ifdef __sun
+/* Solaris and illumos AF_UNIX streams ignore MSG_DONTWAIT and check O_NONBLOCK */
+SWOW_API int swow_stream_fd_nonblock_begin(php_socket_t fd);
+SWOW_API void swow_stream_fd_nonblock_end(php_socket_t fd, int saved_flags);
+#endif
 /* Whether another coroutine waits to read fd: a read now must be refused */
 SWOW_API bool swow_stream_fd_is_being_read(php_socket_t fd);
 SWOW_API void swow_stream_fd_update_busy_error(void);
