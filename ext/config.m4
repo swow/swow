@@ -238,7 +238,7 @@ if test "${PHP_SWOW}" != "no"; then
   SWOW_STD_CFLAGS="${SWOW_STD_CFLAGS} -DHAVE_CONFIG_H"
 
   dnl start build SWOW_CFLAGS
-  SWOW_STD_CFLAGS="${SWOW_STD_CFLAGS} -fvisibility=hidden -std=gnu11"
+  SWOW_STD_CFLAGS="${SWOW_STD_CFLAGS} -fvisibility=hidden -std=gnu11 -fno-strict-aliasing"
   SWOW_STD_CFLAGS="${SWOW_STD_CFLAGS} -Wall -Wextra -Wstrict-prototypes"
   SWOW_STD_CFLAGS="${SWOW_STD_CFLAGS} -Wno-unused-parameter"
   dnl for warning: the argument to '__builtin_assume' has side effects that will be discarded [-Wassume] in PHP
@@ -332,7 +332,25 @@ if test "${PHP_SWOW}" != "no"; then
     AX_CHECK_COMPILE_FLAG(-Werror=implicit-function-declaration, SWOW_MAINTAINER_CFLAGS="${SWOW_MAINTAINER_CFLAGS} -Werror=implicit-function-declaration")
     AX_CHECK_COMPILE_FLAG(-fdiagnostics-show-option,       SWOW_MAINTAINER_CFLAGS="${SWOW_MAINTAINER_CFLAGS} -fdiagnostics-show-option")
     AX_CHECK_COMPILE_FLAG(-fno-optimize-sibling-calls,     SWOW_MAINTAINER_CFLAGS="${SWOW_MAINTAINER_CFLAGS} -fno-optimize-sibling-calls")
-    AX_CHECK_COMPILE_FLAG(-fstack-protector,               SWOW_MAINTAINER_CFLAGS="${SWOW_MAINTAINER_CFLAGS} -fstack-protector")
+    AX_CHECK_COMPILE_FLAG([-fstack-protector], [
+      swow_save_CFLAGS="$CFLAGS"
+      swow_save_LDFLAGS="$LDFLAGS"
+      CFLAGS="$CFLAGS -fstack-protector"
+      LDFLAGS="$LDFLAGS -fstack-protector"
+      AC_MSG_CHECKING([whether -fstack-protector links cleanly])
+      AC_LINK_IFELSE([AC_LANG_PROGRAM([[char buf[64];]], [[buf[0] = 1;]])], [
+        AC_MSG_RESULT([yes])
+        SWOW_MAINTAINER_CFLAGS="${SWOW_MAINTAINER_CFLAGS} -fstack-protector"
+        swow_keep_ssp_ldflags=yes
+      ], [
+        AC_MSG_RESULT([no])
+        swow_keep_ssp_ldflags=no
+      ])
+      CFLAGS="$swow_save_CFLAGS"
+      if test "$swow_keep_ssp_ldflags" != "yes"; then
+        LDFLAGS="$swow_save_LDFLAGS"
+      fi
+    ])
 
     AX_CHECK_COMPILE_FLAG(-Wtypedef-redefinition,          AC_DEFINE([HAVE_WTYPEDEF_REDEFINITION], 1, [-Wtypedef-redefinition is supported]))
 
