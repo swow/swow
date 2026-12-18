@@ -1475,13 +1475,14 @@ static ssize_t swow_stream_write(php_stream *stream, const char *buffer, size_t 
     }
     if (UNEXPECTED(!ret)) {
         cat_errno_t error = is_blocked ? cat_get_last_error_code() : (cat_errno_t) didwrite;
+        const char *error_message = is_blocked ? cat_get_last_error_message() : cat_strerror(error);
 #ifdef PHP_STREAM_FLAG_SUPPRESS_ERRORS
         if (!(stream->flags & PHP_STREAM_FLAG_SUPPRESS_ERRORS))
 #endif
         {
             php_error_docref(
                 NULL, E_NOTICE, "Send of " ZEND_LONG_FMT " bytes failed with errno=%d %s",
-                (zend_long) length, error, cat_get_last_error_message()
+                (zend_long) length, error, error_message
             );
         }
         sock->timeout_event = (error == CAT_ETIMEDOUT);
@@ -1871,7 +1872,14 @@ SWOW_API const php_stream_ops swow_stream_stdio_ops_proxy = {
  * Without it a pipe that was polled once stayed in non-blocking mode, so the next fread()
  * returned an empty string and the next fwrite() wrote only what the pipe buffer took. */
 
+typedef struct swow_stream_fd_waiter_s {
+    cat_queue_t node;
+    cat_coroutine_t *coroutine;
+    bool closed;
+} swow_stream_fd_waiter_t;
+
 typedef struct swow_stream_waiting_fd_s {
+    cat_queue_t waiters;
     int flags;
     uint32_t readers;
     uint32_t writers;
@@ -1890,6 +1898,9 @@ static void swow_stream_waiting_fd_dtor(zval *zv)
 
 static zend_always_inline swow_stream_waiting_fd_t *swow_stream_waiting_fd_find(php_socket_t fd)
 {
+    if (!SWOW_STREAM_G(hooking_native_socket_ops)) {
+        return NULL;
+    }
     return (swow_stream_waiting_fd_t *) zend_hash_index_find_ptr(&SWOW_STREAM_G(waiting_fds), (zend_ulong) fd);
 }
 
@@ -1916,6 +1927,7 @@ static swow_stream_waiting_fd_t *swow_stream_waiting_fd_acquire(php_socket_t fd)
 
     if (waiting == NULL) {
         waiting = (swow_stream_waiting_fd_t *) emalloc(sizeof(*waiting));
+        cat_queue_init(&waiting->waiters);
 #ifndef PHP_WIN32
         waiting->flags = fcntl(fd, F_GETFL);
 #else
@@ -1981,10 +1993,28 @@ SWOW_API void swow_stream_fd_wait_end(php_socket_t fd, bool reading)
  * be applied to that one when the stale wait ends. */
 SWOW_API void swow_stream_fd_closing(php_socket_t fd)
 {
+    if (!SWOW_STREAM_G(hooking_native_socket_ops)) {
+        return;
+    }
     swow_stream_waiting_fd_t *waiting = swow_stream_waiting_fd_find(fd);
 
     if (waiting != NULL) {
         waiting->flags = -1;
+        /* Wake any suspended readers or writers while the stream storage is still alive */
+        if (!cat_queue_empty(&waiting->waiters)) {
+            swow_stream_fd_waiter_t *waiter;
+            waiting->pollers++;
+            while ((waiter = cat_queue_front_data(&waiting->waiters, swow_stream_fd_waiter_t, node)) != NULL) {
+                cat_queue_remove(&waiter->node);
+                cat_queue_init(&waiter->node);
+                waiter->closed = true;
+                if (waiter->coroutine != CAT_COROUTINE_G(current)) {
+                    cat_coroutine_schedule(waiter->coroutine, STREAM, "Stream closing");
+                }
+            }
+            waiting->pollers--;
+            swow_stream_waiting_fd_release(fd, waiting);
+        }
     }
 }
 
@@ -2019,7 +2049,15 @@ SWOW_API int swow_stream_wait_fd_ex(php_socket_t fd, int events, cat_timeout_t t
         return 0;
     }
 
+    swow_stream_waiting_fd_t *waiting;
+    swow_stream_fd_waiter_t waiter;
+
     swow_stream_fd_wait_begin(fd, reading);
+    waiting = swow_stream_waiting_fd_find(fd);
+    ZEND_ASSERT(waiting != NULL);
+    waiter.coroutine = CAT_COROUTINE_G(current);
+    waiter.closed = false;
+    cat_queue_push_back(&waiting->waiters, &waiter.node);
     deadline = timeout >= 0 ? cat_time_msec() + (cat_msec_t) timeout : 0;
     for (;;) {
         cat_pollfd_events_t revents;
@@ -2030,6 +2068,11 @@ SWOW_API int swow_stream_wait_fd_ex(php_socket_t fd, int events, cat_timeout_t t
          * and their hooks call cat_poll() themselves. */
         cat_ret_t ret = cat_poll_one_ex(fd, (cat_pollfd_events_t) events, &revents, timeout,
             CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
+        if (waiter.closed) {
+            cat_update_last_error(CAT_ECANCELED, "Stream has been closed");
+            result = -1;
+            break;
+        }
         if (ret == CAT_RET_NONE) {
             result = 0;
             break;
@@ -2055,6 +2098,7 @@ SWOW_API int swow_stream_wait_fd_ex(php_socket_t fd, int events, cat_timeout_t t
             timeout = (cat_timeout_t) (deadline - now);
         }
     }
+    cat_queue_remove(&waiter.node);
     swow_stream_fd_wait_end(fd, reading);
 
     return result;
@@ -2320,12 +2364,25 @@ SWOW_API void swow_stream_native_socket_adopt_zval(zval *zstream)
     }
 }
 
+static int swow_stream_native_socket_close(php_stream *stream, int close_handle)
+{
+    php_netstream_data_t *sock = (php_netstream_data_t *) stream->abstract;
+    const php_stream_ops *original = swow_stream_native_socket_original(stream);
+
+    if (SWOW_STREAM_G(hooking_native_socket_ops) && close_handle && sock != NULL && sock->socket != SOCK_ERR) {
+        swow_stream_fd_closing(sock->socket);
+    }
+
+    return original->close(stream, close_handle);
+}
+
 static void swow_stream_native_socket_ops_init(swow_stream_native_socket_kind_t kind, const php_stream_ops *original)
 {
     /* keep the label, stream_get_meta_data() reports the same stream_type */
     memcpy(&swow_stream_native_socket_ops_proxy[kind], original, sizeof(*original));
     swow_stream_native_socket_ops_proxy[kind].read = swow_stream_native_socket_read;
     swow_stream_native_socket_ops_proxy[kind].write = swow_stream_native_socket_write;
+    swow_stream_native_socket_ops_proxy[kind].close = swow_stream_native_socket_close;
     swow_stream_native_socket_ops_proxy[kind].set_option = swow_stream_native_socket_set_option;
     /* set last: other threads (ZTS) use the proxy only after they see the original */
     swow_stream_native_socket_ops_original[kind] = original;
@@ -2568,17 +2625,21 @@ static PHP_FUNCTION(swow_stream_socket_sendto)
 /* }}} */
 
 /* {{{ stream_select related functions */
+#if PHP_VERSION_ID < 80700
 static int swow_stream_array_to_fd_set(zval *stream_array, fd_set *fds, php_socket_t *max_fd)
 {
+    HashTable *src_ht;
     zval *elem;
     php_stream *stream;
     int cnt = 0;
 
+    ZVAL_DEREF(stream_array);
     if (Z_TYPE_P(stream_array) != IS_ARRAY) {
         return 0;
     }
 
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(stream_array), elem) {
+    src_ht = zend_array_dup(Z_ARRVAL_P(stream_array));
+    ZEND_HASH_FOREACH_VAL(src_ht, elem) {
         /* Temporary int fd is needed for the STREAM data type on windows, passing this_fd directly to php_stream_cast()
             would eventually bring a wrong result on x64. php_stream_cast() casts to int internally, and this will leave
             the higher bits of a SOCKET variable uninitialized on systems with little endian. */
@@ -2607,25 +2668,56 @@ static int swow_stream_array_to_fd_set(zval *stream_array, fd_set *fds, php_sock
             }
             cnt++;
         }
+        if (UNEXPECTED(EG(exception))) {
+            zend_array_destroy(src_ht);
+            return 0;
+        }
     } ZEND_HASH_FOREACH_END();
+    zend_array_destroy(src_ht);
     return cnt ? 1 : 0;
 }
+#endif
 
-static int swow_stream_array_from_fd_set(zval *stream_array, fd_set *fds)
+static zend_always_inline bool swow_stream_replace_array(zval *target, HashTable *ht)
 {
+    zval new_val, old;
+
+    ZVAL_ARR(&new_val, ht);
+    if (EXPECTED(Z_ISREF_P(target))) {
+        zend_reference *ref = Z_REF_P(target);
+        if (UNEXPECTED(ZEND_REF_HAS_TYPE_SOURCES(ref)) &&
+            UNEXPECTED(!zend_verify_ref_assignable_zval(ref, &new_val, ZEND_ARG_USES_STRICT_TYPES()))) {
+            zval_ptr_dtor(&new_val);
+            return false;
+        }
+        target = &ref->val;
+    }
+    /* Install the new array before destroying the old one so stream_close()
+     * callbacks observe the updated reference instead of a half-freed array */
+    ZVAL_COPY_VALUE(&old, target);
+    ZVAL_COPY_VALUE(target, &new_val);
+    zval_ptr_dtor(&old);
+    return !EG(exception);
+}
+
+#if PHP_VERSION_ID < 80700
+static bool swow_stream_array_from_fd_set(zval *raw_stream_array, fd_set *fds)
+{
+    zval *stream_array = raw_stream_array;
     zval *elem, *dest_elem;
     HashTable *ht;
     php_stream *stream;
-    int ret = 0;
     zend_string *key;
     zend_ulong num_ind;
 
-    if (Z_TYPE_P(stream_array) != IS_ARRAY) {
-        return 0;
+    ZVAL_DEREF(stream_array);
+    if (UNEXPECTED(Z_TYPE_P(stream_array) != IS_ARRAY)) {
+        return swow_stream_replace_array(raw_stream_array, zend_new_array(0));
     }
-    ht = zend_new_array(zend_hash_num_elements(Z_ARRVAL_P(stream_array)));
+    HashTable *src_ht = zend_array_dup(Z_ARRVAL_P(stream_array));
+    ht = zend_new_array(zend_hash_num_elements(src_ht));
 
-    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(stream_array), num_ind, key, elem) {
+    ZEND_HASH_FOREACH_KEY_VAL(src_ht, num_ind, key, elem) {
         php_socket_t this_fd;
 
         ZVAL_DEREF(elem);
@@ -2644,6 +2736,11 @@ static int swow_stream_array_from_fd_set(zval *stream_array, fd_set *fds)
                     stream, PHP_STREAM_AS_FD_FOR_SELECT | PHP_STREAM_CAST_INTERNAL, (void *) &this_fd, 1) &&
             this_fd != SOCK_ERR
         ) {
+            if (UNEXPECTED(EG(exception))) {
+                zend_array_destroy(src_ht);
+                zend_array_destroy(ht);
+                return false;
+            }
             if (PHP_SAFE_FD_ISSET(this_fd, fds)) {
                 if (!key) {
                     dest_elem = zend_hash_index_update(ht, num_ind, elem);
@@ -2652,21 +2749,25 @@ static int swow_stream_array_from_fd_set(zval *stream_array, fd_set *fds)
                 }
 
                 zval_add_ref(dest_elem);
-                ret++;
                 continue;
             }
         }
+        if (UNEXPECTED(EG(exception))) {
+            zend_array_destroy(src_ht);
+            zend_array_destroy(ht);
+            return false;
+        }
     } ZEND_HASH_FOREACH_END();
+    zend_array_destroy(src_ht);
 
     /* destroy old array and add new one */
-    zval_ptr_dtor(stream_array);
-    ZVAL_ARR(stream_array, ht);
-
-    return ret;
+    return swow_stream_replace_array(raw_stream_array, ht);
 }
+#endif
 
-static int swow_stream_array_emulate_read_fd_set(zval *stream_array)
+static int swow_stream_array_emulate_read_fd_set(zval *raw_stream_array)
 {
+    zval *stream_array = raw_stream_array;
     zval *elem, *dest_elem;
     HashTable *ht;
     php_stream *stream;
@@ -2674,6 +2775,7 @@ static int swow_stream_array_emulate_read_fd_set(zval *stream_array)
     zend_ulong num_ind;
     zend_string *key;
 
+    ZVAL_DEREF(stream_array);
     if (Z_TYPE_P(stream_array) != IS_ARRAY) {
         return 0;
     }
@@ -2714,8 +2816,9 @@ static int swow_stream_array_emulate_read_fd_set(zval *stream_array)
 
     if (ret > 0) {
         /* destroy old array and add new one */
-        zval_ptr_dtor(stream_array);
-        ZVAL_ARR(stream_array, ht);
+        if (!swow_stream_replace_array(raw_stream_array, ht)) {
+            return -1;
+        }
     } else {
         zend_array_destroy(ht);
     }
@@ -2723,17 +2826,31 @@ static int swow_stream_array_emulate_read_fd_set(zval *stream_array)
     return ret;
 }
 
+PHP_FUNCTION(swow_stream_select_unlimited);
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_swow_stream_select, 0, 4, MAY_BE_LONG|MAY_BE_FALSE)
     ZEND_ARG_TYPE_INFO(1, read, IS_ARRAY, 1)
     ZEND_ARG_TYPE_INFO(1, write, IS_ARRAY, 1)
     ZEND_ARG_TYPE_INFO(1, except, IS_ARRAY, 1)
     ZEND_ARG_TYPE_INFO(0, seconds, IS_LONG, 1)
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, microseconds, IS_LONG, 1, "null")
+#if PHP_VERSION_ID >= 80600
+    ZEND_ARG_INFO_WITH_DEFAULT_VALUE(0, context, "null")
+#endif
 ZEND_END_ARG_INFO()
 
 PHP_FUNCTION(swow_stream_select)
 {
+#if PHP_VERSION_ID >= 80700
+    PHP_FN(swow_stream_select_unlimited)(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    return;
+#else
     zval *r_array, *w_array, *e_array;
+    zval *raw_r, *raw_w, *raw_e;
+    bool has_r, has_w, has_e;
+#if PHP_VERSION_ID >= 80600
+    zval *z_context = NULL;
+#endif
     struct timeval tv, *tv_p = NULL;
     fd_set rfds, wfds, efds;
     php_socket_t max_fd = 0;
@@ -2745,7 +2862,11 @@ PHP_FUNCTION(swow_stream_select)
 #endif // PHP_VERSION_ID >= 80100
     int set_count, max_set_count = 0;
 
+#if PHP_VERSION_ID >= 80600
+    ZEND_PARSE_PARAMETERS_START(4, 6)
+#else
     ZEND_PARSE_PARAMETERS_START(4, 5)
+#endif
         Z_PARAM_ARRAY_EX2(r_array, 1, 1, 0)
         Z_PARAM_ARRAY_EX2(w_array, 1, 1, 0)
         Z_PARAM_ARRAY_EX2(e_array, 1, 1, 0)
@@ -2756,28 +2877,56 @@ PHP_FUNCTION(swow_stream_select)
 #else
         Z_PARAM_LONG_OR_NULL(usec, usecnull)
 #endif // PHP_VERSION_ID < 80100
+#if PHP_VERSION_ID >= 80600
+        Z_PARAM_RESOURCE_OR_NULL(z_context)
+#endif
     ZEND_PARSE_PARAMETERS_END();
+
+    raw_r = ZEND_CALL_ARG(execute_data, 1);
+    raw_w = ZEND_CALL_ARG(execute_data, 2);
+    raw_e = ZEND_CALL_ARG(execute_data, 3);
+    has_r = r_array != NULL;
+    has_w = w_array != NULL;
+    has_e = e_array != NULL;
+
+#if PHP_VERSION_ID >= 80600
+    if (z_context != NULL) {
+        (void) php_stream_context_from_zval(z_context, 0);
+        if (UNEXPECTED(EG(exception))) {
+            RETURN_THROWS();
+        }
+    }
+#endif
 
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);
     FD_ZERO(&efds);
 
-    if (r_array != NULL) {
-        set_count = swow_stream_array_to_fd_set(r_array, &rfds, &max_fd);
+    if (has_r) {
+        set_count = swow_stream_array_to_fd_set(raw_r, &rfds, &max_fd);
+        if (UNEXPECTED(EG(exception))) {
+            RETURN_THROWS();
+        }
         if (set_count > max_set_count)
             max_set_count = set_count;
         sets += set_count;
     }
 
-    if (w_array != NULL) {
-        set_count = swow_stream_array_to_fd_set(w_array, &wfds, &max_fd);
+    if (has_w) {
+        set_count = swow_stream_array_to_fd_set(raw_w, &wfds, &max_fd);
+        if (UNEXPECTED(EG(exception))) {
+            RETURN_THROWS();
+        }
         if (set_count > max_set_count)
             max_set_count = set_count;
         sets += set_count;
     }
 
-    if (e_array != NULL) {
-        set_count = swow_stream_array_to_fd_set(e_array, &efds, &max_fd);
+    if (has_e) {
+        set_count = swow_stream_array_to_fd_set(raw_e, &efds, &max_fd);
+        if (UNEXPECTED(EG(exception))) {
+            RETURN_THROWS();
+        }
         if (set_count > max_set_count)
             max_set_count = set_count;
         sets += set_count;
@@ -2788,16 +2937,14 @@ PHP_FUNCTION(swow_stream_select)
         RETURN_THROWS();
     }
 
-    PHP_SAFE_MAX_FD(max_fd, max_set_count);
+    if (!PHP_SAFE_MAX_FD(max_fd, max_set_count)) {
+        RETURN_FALSE;
+    }
 
 #if PHP_VERSION_ID >= 80100
-    if (secnull && !usecnull) {
-        if (usec == 0) {
-            php_error_docref(NULL, E_DEPRECATED, "Argument #5 ($microseconds) should be null instead of 0 when argument #4 ($seconds) is null");
-        } else {
-            zend_argument_value_error(5, "must be null when argument #4 ($seconds) is null");
-            RETURN_THROWS();
-        }
+    if (secnull && !usecnull && usec != 0) {
+        zend_argument_value_error(5, "must be null when argument #4 ($seconds) is null");
+        RETURN_THROWS();
     }
 #endif // PHP_VERSION_ID >= 80100
 
@@ -2823,16 +2970,17 @@ PHP_FUNCTION(swow_stream_select)
     /* slight hack to support buffered data; if there is data sitting in the
      * read buffer of any of the streams in the read array, let's pretend
      * that we selected, but return only the readable sockets */
-    if (r_array != NULL) {
-        retval = swow_stream_array_emulate_read_fd_set(r_array);
+    if (has_r) {
+        retval = swow_stream_array_emulate_read_fd_set(raw_r);
+        if (UNEXPECTED(retval < 0)) {
+            RETURN_THROWS();
+        }
         if (retval > 0) {
-            if (w_array != NULL) {
-                zval_ptr_dtor(w_array);
-                ZVAL_EMPTY_ARRAY(w_array);
+            if (has_w && !swow_stream_replace_array(raw_w, zend_new_array(0))) {
+                RETURN_THROWS();
             }
-            if (e_array != NULL) {
-                zval_ptr_dtor(e_array);
-                ZVAL_EMPTY_ARRAY(e_array);
+            if (has_e && !swow_stream_replace_array(raw_e, zend_new_array(0))) {
+                RETURN_THROWS();
             }
             RETURN_LONG(retval);
         }
@@ -2868,49 +3016,44 @@ PHP_FUNCTION(swow_stream_select)
         RETURN_FALSE;
     }
 
-    if (r_array != NULL) {
-        swow_stream_array_from_fd_set(r_array, &rfds);
+    if (has_r && !swow_stream_array_from_fd_set(raw_r, &rfds)) {
+        RETURN_THROWS();
     }
-    if (w_array != NULL) {
-        swow_stream_array_from_fd_set(w_array, &wfds);
+    if (has_w && !swow_stream_array_from_fd_set(raw_w, &wfds)) {
+        RETURN_THROWS();
     }
-    if (e_array != NULL) {
-        swow_stream_array_from_fd_set(e_array, &efds);
+    if (has_e && !swow_stream_array_from_fd_set(raw_e, &efds)) {
+        RETURN_THROWS();
     }
 
     RETURN_LONG(retval);
+#endif
 }
 /* }}} */
 
 /* {{{ stream_select_unlimited related functions */
-
-typedef struct swow_stream_pollfd_map_bucket_s {
-    cat_pollfd_t *pollfd;
-} swow_stream_pollfd_map_bucket_t;
 
 typedef struct swow_stream_pollfd_context_s {
     cat_pollfd_t fds_stacked[8];
     cat_pollfd_t *fds;
     cat_nfds_t nfds;
     uint32_t size;
+    php_socket_t max_fd;
 } swow_stream_pollfd_context_t;
-
-static void swow_stream_pollfd_map_bucket_dtor_func(zval *pDest)
-{
-    cat_pollfd_t *pollfd = (cat_pollfd_t *) Z_PTR_P(pDest);
-    efree(pollfd);
-}
 
 static void swow_stream_array_to_pollfd_map(zval *stream_array, HashTable *pollfd_map, swow_stream_pollfd_context_t *context, cat_pollfd_events_t event)
 {
+    HashTable *src_ht;
     zval *stream_zval;
     php_stream *stream;
 
+    ZVAL_DEREF(stream_array);
     if (Z_TYPE_P(stream_array) != IS_ARRAY) {
         return;
     }
 
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(stream_array), stream_zval) {
+    src_ht = zend_array_dup(Z_ARRVAL_P(stream_array));
+    ZEND_HASH_FOREACH_VAL(src_ht, stream_zval) {
         /* Temporary int fd is needed for the STREAM data type on windows, passing this_fd directly to php_stream_cast()
             would eventually bring a wrong result on x64. php_stream_cast() casts to int internally, and this will leave
             the higher bits of a SOCKET variable uninitialized on systems with little endian. */
@@ -2931,10 +3074,17 @@ static void swow_stream_array_to_pollfd_map(zval *stream_array, HashTable *pollf
                 stream, PHP_STREAM_AS_FD_FOR_SELECT | PHP_STREAM_CAST_INTERNAL, (void *) &this_fd, 1) &&
             this_fd != -1
         ) {
-            swow_stream_pollfd_map_bucket_t *pollfd_bucket = (swow_stream_pollfd_map_bucket_t *) zend_hash_index_find_ptr(pollfd_map, this_fd);
-            if (pollfd_bucket == NULL) {
+            if (UNEXPECTED(EG(exception))) {
+                zend_array_destroy(src_ht);
+                return;
+            }
+            if (this_fd > context->max_fd) {
+                context->max_fd = this_fd;
+            }
+            /* Store 1-based array indices so reallocating context->fds never leaves dangling pointers */
+            uintptr_t slot = (uintptr_t) zend_hash_index_find_ptr(pollfd_map, this_fd);
+            if (slot == 0) {
                 uint32_t index = context->nfds++;
-                pollfd_bucket = (swow_stream_pollfd_map_bucket_t *) ecalloc(1, sizeof(*pollfd_bucket));
                 if (UNEXPECTED(index == context->size)) {
                     context->size += context->size;
                     if (context->fds == context->fds_stacked) {
@@ -2944,32 +3094,39 @@ static void swow_stream_array_to_pollfd_map(zval *stream_array, HashTable *pollf
                         context->fds = (cat_pollfd_t *) erealloc(context->fds, context->size * sizeof(*context->fds));
                     }
                 }
-                pollfd_bucket->pollfd = &context->fds[index];
-                pollfd_bucket->pollfd->events = event;
-                pollfd_bucket->pollfd->fd = this_fd;
-                pollfd_bucket->pollfd->revents = POLLNONE;
-                zend_hash_index_add_ptr(pollfd_map, this_fd, pollfd_bucket);
+                context->fds[index].events = event;
+                context->fds[index].fd = this_fd;
+                context->fds[index].revents = POLLNONE;
+                zend_hash_index_add_ptr(pollfd_map, this_fd, (void *) (uintptr_t) (index + 1));
             } else {
-                pollfd_bucket->pollfd->events |= event;
+                context->fds[slot - 1].events |= event;
             }
         }
+        if (UNEXPECTED(EG(exception))) {
+            zend_array_destroy(src_ht);
+            return;
+        }
     } ZEND_HASH_FOREACH_END();
+    zend_array_destroy(src_ht);
 }
 
-static void swow_stream_array_from_pollfd_map(zval *stream_array, HashTable *pollfd_map, cat_pollfd_events_t event)
+static bool swow_stream_array_from_pollfd_map(zval *raw_stream_array, HashTable *pollfd_map, const swow_stream_pollfd_context_t *context, cat_pollfd_events_t event)
 {
+    zval *stream_array = raw_stream_array;
     HashTable *new_stream_array;
     zval *stream_zval, *dest_stream_zval;
     php_stream *stream;
     zend_string *string_key;
     zend_ulong index_key;
 
-    if (Z_TYPE_P(stream_array) != IS_ARRAY) {
-        return;
+    ZVAL_DEREF(stream_array);
+    if (UNEXPECTED(Z_TYPE_P(stream_array) != IS_ARRAY)) {
+        return swow_stream_replace_array(raw_stream_array, zend_new_array(0));
     }
-    new_stream_array = zend_new_array(zend_hash_num_elements(Z_ARRVAL_P(stream_array)));
+    HashTable *src_ht = zend_array_dup(Z_ARRVAL_P(stream_array));
+    new_stream_array = zend_new_array(zend_hash_num_elements(src_ht));
 
-    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(stream_array), index_key, string_key, stream_zval) {
+    ZEND_HASH_FOREACH_KEY_VAL(src_ht, index_key, string_key, stream_zval) {
         php_socket_t this_fd;
 
         ZVAL_DEREF(stream_zval);
@@ -2988,9 +3145,17 @@ static void swow_stream_array_from_pollfd_map(zval *stream_array, HashTable *pol
                     stream, PHP_STREAM_AS_FD_FOR_SELECT | PHP_STREAM_CAST_INTERNAL, (void *) &this_fd, 1) &&
             this_fd != SOCK_ERR
         ) {
-            swow_stream_pollfd_map_bucket_t *bucket = (swow_stream_pollfd_map_bucket_t *) zend_hash_index_find_ptr(pollfd_map, this_fd);
-            cat_pollfd_t *pollfd = bucket->pollfd;
-            if ((pollfd->revents & event) == event) {
+            if (UNEXPECTED(EG(exception))) {
+                zend_array_destroy(src_ht);
+                zend_array_destroy(new_stream_array);
+                return false;
+            }
+            uintptr_t slot = (uintptr_t) zend_hash_index_find_ptr(pollfd_map, this_fd);
+            if (UNEXPECTED(slot == 0)) {
+                continue;
+            }
+            const cat_pollfd_t *pollfd = &context->fds[slot - 1];
+            if ((pollfd->revents & event) != 0) {
                 if (!string_key) {
                     dest_stream_zval = zend_hash_index_update(new_stream_array, index_key, stream_zval);
                 } else {
@@ -3000,11 +3165,16 @@ static void swow_stream_array_from_pollfd_map(zval *stream_array, HashTable *pol
                 continue;
             }
         }
+        if (UNEXPECTED(EG(exception))) {
+            zend_array_destroy(src_ht);
+            zend_array_destroy(new_stream_array);
+            return false;
+        }
     } ZEND_HASH_FOREACH_END();
+    zend_array_destroy(src_ht);
 
     /* destroy old array and add new one */
-    zval_ptr_dtor(stream_array);
-    ZVAL_ARR(stream_array, new_stream_array);
+    return swow_stream_replace_array(raw_stream_array, new_stream_array);
 }
 
 #define arginfo_swow_stream_select_unlimited arginfo_swow_stream_select
@@ -3012,28 +3182,86 @@ static void swow_stream_array_from_pollfd_map(zval *stream_array, HashTable *pol
 PHP_FUNCTION(swow_stream_select_unlimited)
 {
     zval *r_array, *w_array, *e_array;
+    zval *raw_r, *raw_w, *raw_e;
+    bool has_r, has_w, has_e;
+#if PHP_VERSION_ID >= 80600
+    zval *z_context = NULL;
+#endif
     struct timeval tv, *tv_p = NULL;
     zend_long sec, usec = 0;
     bool secnull;
     bool usecnull = 1;
     int retval;
 
+#if PHP_VERSION_ID >= 80600
+    ZEND_PARSE_PARAMETERS_START(4, 6)
+#else
     ZEND_PARSE_PARAMETERS_START(4, 5)
+#endif
         Z_PARAM_ARRAY_EX2(r_array, 1, 1, 0)
         Z_PARAM_ARRAY_EX2(w_array, 1, 1, 0)
         Z_PARAM_ARRAY_EX2(e_array, 1, 1, 0)
         Z_PARAM_LONG_OR_NULL(sec, secnull)
         Z_PARAM_OPTIONAL
         Z_PARAM_LONG_OR_NULL(usec, usecnull)
+#if PHP_VERSION_ID >= 80600
+        Z_PARAM_RESOURCE_OR_NULL(z_context)
+#endif
     ZEND_PARSE_PARAMETERS_END();
 
-    if (secnull && !usecnull) {
-        if (usec == 0) {
-            php_error_docref(NULL, E_DEPRECATED, "Argument #5 ($microseconds) should be null instead of 0 when argument #4 ($seconds) is null");
-        } else {
-            zend_argument_value_error(5, "must be null when argument #4 ($seconds) is null");
+    raw_r = ZEND_CALL_ARG(execute_data, 1);
+    raw_w = ZEND_CALL_ARG(execute_data, 2);
+    raw_e = ZEND_CALL_ARG(execute_data, 3);
+    has_r = r_array != NULL;
+    has_w = w_array != NULL;
+    has_e = e_array != NULL;
+
+#if PHP_VERSION_ID >= 80600
+    if (z_context != NULL) {
+        (void) php_stream_context_from_zval(z_context, 0);
+        if (UNEXPECTED(EG(exception))) {
             RETURN_THROWS();
         }
+    }
+#endif
+
+    HashTable _pollfd_map, *pollfd_map = &_pollfd_map;
+    swow_stream_pollfd_context_t context;
+    context.fds = context.fds_stacked;
+    context.nfds = 0;
+    context.size = CAT_ARRAY_SIZE(context.fds_stacked);
+    context.max_fd = 0;
+
+    zend_hash_init(pollfd_map, 0, NULL, NULL, false);
+
+    if (has_r) {
+        swow_stream_array_to_pollfd_map(raw_r, pollfd_map, &context, POLLIN);
+        if (UNEXPECTED(EG(exception))) {
+            goto _out;
+        }
+    }
+    if (has_w) {
+        swow_stream_array_to_pollfd_map(raw_w, pollfd_map, &context, POLLOUT);
+        if (UNEXPECTED(EG(exception))) {
+            goto _out;
+        }
+    }
+    if (has_e) {
+        swow_stream_array_to_pollfd_map(raw_e, pollfd_map, &context, POLLPRI);
+        if (UNEXPECTED(EG(exception))) {
+            goto _out;
+        }
+    }
+
+    if (context.nfds == 0) {
+        zend_value_error("No stream arrays were passed");
+        goto _out;
+    }
+    ZEND_ASSERT(context.nfds == zend_hash_num_elements(pollfd_map));
+
+    if (secnull && !usecnull && usec != 0) {
+        zend_argument_value_error(5, "must be null when argument #4 ($seconds) is null");
+        goto _out;
     }
 
     /* If seconds is not set to null, build the timeval, else we wait indefinitely */
@@ -3041,12 +3269,12 @@ PHP_FUNCTION(swow_stream_select_unlimited)
 
         if (sec < 0) {
             zend_argument_value_error(4, "must be greater than or equal to 0");
-            RETURN_THROWS();
+            goto _out;
         } else if (usec < 0) {
             // there's a bug before b751c24e233945281b08ef15b569a63feb6e0c48
             // here we fixed it
             zend_argument_value_error(5, "must be greater than or equal to 0");
-            RETURN_THROWS();
+            goto _out;
         }
 
         /* Windows, Solaris and BSD do not like microsecond values which are >= 1 sec */
@@ -3058,48 +3286,22 @@ PHP_FUNCTION(swow_stream_select_unlimited)
     /* slight hack to support buffered data; if there is data sitting in the
      * read buffer of any of the streams in the read array, let's pretend
      * that we selected, but return only the readable sockets */
-    if (r_array != NULL) {
-        retval = swow_stream_array_emulate_read_fd_set(r_array);
+    if (has_r) {
+        retval = swow_stream_array_emulate_read_fd_set(raw_r);
+        if (UNEXPECTED(retval < 0)) {
+            goto _out;
+        }
         if (retval > 0) {
-            if (w_array != NULL) {
-                zval_ptr_dtor(w_array);
-                ZVAL_EMPTY_ARRAY(w_array);
+            if (has_w && !swow_stream_replace_array(raw_w, zend_new_array(0))) {
+                goto _out;
             }
-            if (e_array != NULL) {
-                zval_ptr_dtor(e_array);
-                ZVAL_EMPTY_ARRAY(e_array);
+            if (has_e && !swow_stream_replace_array(raw_e, zend_new_array(0))) {
+                goto _out;
             }
-            RETURN_LONG(retval);
+            RETVAL_LONG(retval);
+            goto _out;
         }
     }
-
-    HashTable _pollfd_map, *pollfd_map = &_pollfd_map;
-    swow_stream_pollfd_context_t context;
-    context.fds = context.fds_stacked;
-    context.nfds = 0;
-    context.size = CAT_ARRAY_SIZE(context.fds_stacked);
-
-    zend_hash_init(
-        pollfd_map, 0,
-        NULL, swow_stream_pollfd_map_bucket_dtor_func, false
-    );
-
-    if (r_array != NULL) {
-        swow_stream_array_to_pollfd_map(r_array, pollfd_map, &context, POLLIN);
-    }
-    if (w_array != NULL) {
-        swow_stream_array_to_pollfd_map(w_array, pollfd_map, &context, POLLOUT);
-    }
-    if (e_array != NULL) {
-        swow_stream_array_to_pollfd_map(e_array, pollfd_map, &context, POLLERR);
-    }
-
-    if (context.nfds == 0) {
-        zend_value_error("No stream arrays were passed");
-        ZEND_ASSERT_HAS_EXCEPTION();
-        goto _out;
-    }
-    ZEND_ASSERT(context.nfds == zend_hash_num_elements(pollfd_map));
 
     /* the same descriptor may be listed in several arrays, the registry counts each entry */
     for (cat_nfds_t i = 0; i < context.nfds; i++) {
@@ -3110,24 +3312,51 @@ PHP_FUNCTION(swow_stream_select_unlimited)
         swow_stream_fd_poll_end(context.fds[i].fd);
     }
 
+    if (retval >= 0) {
+        retval = 0;
+        for (cat_nfds_t i = 0; i < context.nfds; i++) {
+            const cat_pollfd_t *pfd = &context.fds[i];
+            cat_bool_t invalid = (pfd->revents & POLLNVAL) != 0;
+#ifndef PHP_WIN32
+            if ((pfd->revents & POLLERR) && fcntl(pfd->fd, F_GETFD) == -1 && errno == EBADF) {
+                invalid = cat_true;
+            }
+#endif
+            if (UNEXPECTED(invalid)) {
+                cat_update_last_error(CAT_EBADF, "Select file descriptor is invalid");
+                retval = -1;
+                break;
+            }
+            if ((pfd->events & POLLIN) && (pfd->revents & (POLLIN | POLLHUP | POLLERR))) {
+                retval++;
+            }
+            if ((pfd->events & POLLOUT) && (pfd->revents & (POLLOUT | POLLERR))) {
+                retval++;
+            }
+            if ((pfd->events & POLLPRI) && (pfd->revents & POLLPRI)) {
+                retval++;
+            }
+        }
+    }
+
     if (retval == -1) {
         /* the warning names the system error, and a signal reports EINTR the way
          * the core does */
         errno = cat_orig_errno(cat_get_last_error_code());
-        php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s (max_fd=%d)",
-            errno, strerror(errno), INT_MAX);
+        php_error_docref(NULL, E_WARNING, "Unable to select [%d]: %s (max_fd=" PHP_SOCKET_FMT ")",
+            errno, strerror(errno), context.max_fd);
         RETVAL_FALSE;
         goto _out;
     }
 
-    if (r_array != NULL) {
-        swow_stream_array_from_pollfd_map(r_array, pollfd_map, POLLIN);
+    if (has_r && !swow_stream_array_from_pollfd_map(raw_r, pollfd_map, &context, POLLIN | POLLHUP | POLLERR)) {
+        goto _out;
     }
-    if (w_array != NULL) {
-        swow_stream_array_from_pollfd_map(w_array, pollfd_map, POLLOUT);
+    if (has_w && !swow_stream_array_from_pollfd_map(raw_w, pollfd_map, &context, POLLOUT | POLLERR)) {
+        goto _out;
     }
-    if (e_array != NULL) {
-        swow_stream_array_from_pollfd_map(e_array, pollfd_map, POLLERR);
+    if (has_e && !swow_stream_array_from_pollfd_map(raw_e, pollfd_map, &context, POLLPRI)) {
+        goto _out;
     }
 
     RETVAL_LONG(retval);
@@ -3344,36 +3573,42 @@ static PHP_FUNCTION(swow_socket_export_stream)
     stream_data->timeout.tv_sec = SWOW_DEFAULT_SOCKET_TIMEOUT;
     stream_data->timeout.tv_usec = 0;
 
-    php_stream_to_zval(stream, &socket->zstream);
-
     // swow logic:
     {
         swow_netstream_data_t *data = (swow_netstream_data_t *) stream->abstract;
         php_socket_t sock = data->sock.socket;
-        cat_socket_t *socket = &data->socket;
-        socket = cat_socket_create(socket, socket_type);
-        if (socket == NULL) {
+        cat_socket_t *csocket = &data->socket;
+        cat_socket_init(csocket);
+        csocket = cat_socket_create(csocket, socket_type);
+        if (csocket == NULL) {
             goto _error;
         }
 #ifdef CAT_OS_UNIX_LIKE
         if (socket_type & CAT_SOCKET_TYPE_FLAG_LOCAL) {
-            if (!cat_socket_open_os_fd(socket, sock)) {
+            if (!cat_socket_open_os_fd(csocket, sock)) {
                 goto _error;
             }
         } else
 #endif
         {
-            if (!cat_socket_open_os_socket(socket, sock)) {
+            if (!cat_socket_open_os_socket(csocket, sock)) {
                 goto _error;
             }
         }
     }
 
+    php_stream_to_zval(stream, &socket->zstream);
     RETURN_COPY(&socket->zstream);
-    return;
 
     _error:
-    zval_ptr_dtor(return_value);
+    {
+        swow_netstream_data_t *data = (swow_netstream_data_t *) stream->abstract;
+        if (cat_socket_is_available(&data->socket)) {
+            cat_socket_close(&data->socket);
+        }
+        stream_data->socket = SOCK_ERR;
+        php_stream_close(stream);
+    }
     RETURN_FALSE;
 }
 
@@ -3415,6 +3650,14 @@ zend_result swow_stream_module_init(INIT_FUNC_ARGS)
     (void) swow_hook_internal_function_handler_ex(
         ZEND_STRL("stream_socket_pair"), PHP_FN(swow_stream_socket_pair), &PHP_FN(original_stream_socket_pair)
     );
+    socket_ce = (zend_class_entry *) zend_hash_str_find_ptr(CG(class_table), ZEND_STRL("socket"));
+    if (socket_ce != NULL) {
+        (void) swow_hook_internal_function_handler_ex(
+            ZEND_STRL("socket_export_stream"),
+            PHP_FN(swow_socket_export_stream),
+            &PHP_FN(original_socket_export_stream)
+        );
+    }
     if (swow_stream_php_wrapper_hook() != SUCCESS) {
         return FAILURE;
     }
@@ -3494,17 +3737,6 @@ zend_result swow_stream_runtime_init(INIT_FUNC_ARGS)
     // prepare tty sockets (FIXME: Why won't Zend bzero() it when we are in ZTS?)
     memset(SWOW_STREAM_G(tty_sockets), 0, sizeof(SWOW_STREAM_G(tty_sockets)));
     cat_queue_init(&SWOW_STREAM_G(persistent_streams));
-
-    if (socket_ce == (zend_class_entry *) -1) {
-        socket_ce = (zend_class_entry *) zend_hash_str_find_ptr(CG(class_table), ZEND_STRL("socket"));
-    }
-    if (socket_ce != NULL && PHP_FN(original_socket_export_stream) == (zif_handler) -1) {
-        (void) swow_hook_internal_function_handler_ex(
-            ZEND_STRL("socket_export_stream"),
-            PHP_FN(swow_socket_export_stream),
-            &PHP_FN(original_socket_export_stream)
-        );
-    }
 
     return SUCCESS;
 }
