@@ -95,6 +95,9 @@ struct pdo_pgsql_stmt {
     zend_string *query;
 #endif // PHP_VERSION_ID
     char **param_values;
+    zend_string **param_strings;
+    Oid *param_oids;
+    uint32_t param_count;
     int *param_lengths;
     int *param_formats;
     Oid *param_types;
@@ -104,6 +107,8 @@ struct pdo_pgsql_stmt {
     bool is_cursor_declared;
     bool is_unbuffered;
     bool is_running_unbuffered;
+    bool in_execution;
+    bool in_param_hook;
 };
 
 typedef struct {

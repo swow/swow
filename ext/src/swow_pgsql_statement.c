@@ -22,7 +22,7 @@
 
 #include "php_version.h"
 
-// from ext/pdo_pgsql/pgsql_statement.c @ 48a344a1994e80d4e7249b9373837f4c7442a10f
+// from ext/pdo_pgsql/pgsql_statement.c @ 9fd56c976a2eaa1a2efbbb47df1aad471d5bc795
 #include "php.h"
 #include "php_ini.h"
 #include "ext/standard/info.h"
@@ -214,10 +214,32 @@ static void pgsql_stmt_finish(pdo_pgsql_stmt *S, int fin_mode)
     }
 }
 
+static void pgsql_stmt_clear_param_strings(pdo_pgsql_stmt *S)
+{
+    if (S->param_strings != NULL) {
+        for (uint32_t i = 0; i < S->param_count; i++) {
+            if (S->param_strings[i] != NULL) {
+                zend_string_release(S->param_strings[i]);
+                S->param_strings[i] = NULL;
+                if (S->param_values != NULL) {
+                    S->param_values[i] = NULL;
+                }
+                if (S->param_lengths != NULL) {
+                    S->param_lengths[i] = 0;
+                }
+            }
+        }
+    }
+}
+
 static int pgsql_stmt_dtor(pdo_stmt_t *stmt)
 {
     pdo_pgsql_stmt *S = (pdo_pgsql_stmt*)stmt->driver_data;
     bool server_obj_usable = php_pdo_stmt_valid_db_obj_handle(stmt);
+
+    if (server_obj_usable) {
+        S->H->in_stmt_dtor = 1;
+    }
 
     pgsql_stmt_finish(S, FIN_DISCARD|(server_obj_usable ? FIN_CLOSE|FIN_ABORT : 0));
 
@@ -246,6 +268,16 @@ static int pgsql_stmt_dtor(pdo_stmt_t *stmt)
     if (S->param_values) {
         efree(S->param_values);
         S->param_values = NULL;
+    }
+    if (S->param_strings) {
+        pgsql_stmt_clear_param_strings(S);
+        efree(S->param_strings);
+        S->param_strings = NULL;
+        S->param_count = 0;
+    }
+    if (S->param_oids) {
+        efree(S->param_oids);
+        S->param_oids = NULL;
     }
     if (S->param_formats) {
         efree(S->param_formats);
@@ -284,6 +316,10 @@ static int pgsql_stmt_dtor(pdo_stmt_t *stmt)
         S->cursor_name = NULL;
     }
 
+    if (server_obj_usable) {
+        S->H->in_stmt_dtor = 0;
+    }
+
     if(S->cols) {
         efree(S->cols);
         S->cols = NULL;
@@ -299,6 +335,28 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
     pdo_pgsql_db_handle *H = S->H;
     ExecStatusType status;
     int dispatch_result = 1;
+    int num_bound_params;
+    int ret = 0;
+
+    if (UNEXPECTED(S->in_execution || S->in_param_hook)) {
+        zend_throw_error(NULL, "Cannot execute a PDOStatement while it is already executing");
+        return 0;
+    }
+
+    S->in_execution = true;
+#if PHP_VERSION_ID < 80100
+    char *active_query_string = stmt->active_query_string != NULL
+        ? estrndup(stmt->active_query_string, stmt->active_query_stringlen)
+        : NULL;
+#else
+    zend_string *active_query_string = stmt->active_query_string != NULL
+        ? zend_string_copy(stmt->active_query_string)
+        : NULL;
+#endif
+    num_bound_params = stmt->bound_params ? (int) zend_hash_num_elements(stmt->bound_params) : 0;
+    if (S->param_values != NULL && (uint32_t) num_bound_params > S->param_count) {
+        num_bound_params = (int) S->param_count;
+    }
 
     bool in_trans = stmt->dbh->methods->in_transaction(stmt->dbh);
 
@@ -339,9 +397,9 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
 
 // diff since php/php-src@6ae12093ce1067f2b4604a8bf00c975d7c2f8783
 #if PHP_VERSION_ID < 80100
-        spprintf(&q, 0, "DECLARE %s SCROLL CURSOR WITH HOLD FOR %s", S->cursor_name, stmt->active_query_string);
+        spprintf(&q, 0, "DECLARE %s SCROLL CURSOR WITH HOLD FOR %s", S->cursor_name, active_query_string != NULL ? active_query_string : "");
 #else
-        spprintf(&q, 0, "DECLARE %s SCROLL CURSOR WITH HOLD FOR %s", S->cursor_name, ZSTR_VAL(stmt->active_query_string));
+        spprintf(&q, 0, "DECLARE %s SCROLL CURSOR WITH HOLD FOR %s", S->cursor_name, active_query_string != NULL ? ZSTR_VAL(active_query_string) : "");
 #endif // PHP_VERSION_ID < 80500
         S->result = cat_pq_exec(H->server, q);
         efree(q);
@@ -350,7 +408,7 @@ static int pgsql_stmt_execute(pdo_stmt_t *stmt)
         status = PQresultStatus(S->result);
         if (status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK) {
             pdo_pgsql_error_stmt(stmt, status, pdo_pgsql_sqlstate(S->result));
-            return 0;
+            goto cleanup;
         }
         PQclear(S->result);
 
@@ -371,11 +429,11 @@ stmt_retry:
 // diff since php/php-src@6ae12093ce1067f2b4604a8bf00c975d7c2f8783
 #if PHP_VERSION_ID < 80100
             S->result = cat_pq_prepare(H->server, S->stmt_name, S->query,
-                        stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
+                        num_bound_params,
                         S->param_types);
 #else
             S->result = cat_pq_prepare(H->server, S->stmt_name, ZSTR_VAL(S->query),
-                        stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
+                        num_bound_params,
                         S->param_types);
 #endif // PHP_VERSION_ID < 80500
             status = PQresultStatus(S->result);
@@ -409,25 +467,21 @@ stmt_retry:
                         goto stmt_retry;
                     } else {
                         pdo_pgsql_error_stmt(stmt, status, sqlstate);
-                        return 0;
+                        goto cleanup;
                     }
                 }
             }
         }
         if (S->is_unbuffered) {
             dispatch_result = PQsendQueryPrepared(H->server, S->stmt_name,
-                    stmt->bound_params ?
-                        zend_hash_num_elements(stmt->bound_params) :
-                        0,
+                    num_bound_params,
                     (const char**)S->param_values,
                     S->param_lengths,
                     S->param_formats,
                     0);
         } else {
             S->result = cat_pq_exec_prepared(H->server, S->stmt_name,
-                stmt->bound_params ?
-                    zend_hash_num_elements(stmt->bound_params) :
-                    0,
+                num_bound_params,
                 (const char**)S->param_values,
                 S->param_lengths,
                 S->param_formats,
@@ -439,7 +493,7 @@ stmt_retry:
         /* execute query with parameters */
         if (S->is_unbuffered) {
             dispatch_result = PQsendQueryParams(H->server, S->query,
-                    stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
+                    num_bound_params,
                     S->param_types,
                     (const char**)S->param_values,
                     S->param_lengths,
@@ -447,7 +501,7 @@ stmt_retry:
                     0);
         } else {
             S->result = cat_pq_exec_params(H->server, S->query,
-                stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
+                num_bound_params,
                 S->param_types,
                 (const char**)S->param_values,
                 S->param_lengths,
@@ -456,10 +510,11 @@ stmt_retry:
         }
     } else {
         /* execute plain query (with embedded parameters) */
+        const char *plain_query = active_query_string != NULL ? active_query_string : "";
         if (S->is_unbuffered) {
-            dispatch_result = PQsendQuery(H->server, stmt->active_query_string);
+            dispatch_result = PQsendQuery(H->server, plain_query);
         } else {
-            S->result = cat_pq_exec(H->server, stmt->active_query_string);
+            S->result = cat_pq_exec(H->server, plain_query);
         }
     }
 #else
@@ -467,7 +522,7 @@ stmt_retry:
         /* execute query with parameters */
         if (S->is_unbuffered) {
             dispatch_result = PQsendQueryParams(H->server, ZSTR_VAL(S->query),
-                    stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
+                    num_bound_params,
                     S->param_types,
                     (const char**)S->param_values,
                     S->param_lengths,
@@ -475,7 +530,7 @@ stmt_retry:
                     0);
         } else {
             S->result = cat_pq_exec_params(H->server, ZSTR_VAL(S->query),
-                stmt->bound_params ? zend_hash_num_elements(stmt->bound_params) : 0,
+                num_bound_params,
                 S->param_types,
                 (const char**)S->param_values,
                 S->param_lengths,
@@ -484,10 +539,11 @@ stmt_retry:
         }
     } else {
         /* execute plain query (with embedded parameters) */
+        const char *plain_query = active_query_string != NULL ? ZSTR_VAL(active_query_string) : "";
         if (S->is_unbuffered) {
-            dispatch_result = PQsendQuery(H->server, ZSTR_VAL(stmt->active_query_string));
+            dispatch_result = PQsendQuery(H->server, plain_query);
         } else {
-            S->result = cat_pq_exec(H->server, ZSTR_VAL(stmt->active_query_string));
+            S->result = cat_pq_exec(H->server, plain_query);
         }
     }
 #endif // PHP_VERSION_ID < 80500
@@ -498,7 +554,7 @@ stmt_retry:
         if (!dispatch_result) {
             pdo_pgsql_error_stmt(stmt, 0, NULL);
             H->running_stmt = NULL;
-            return 0;
+            goto cleanup;
         }
         S->is_running_unbuffered = true;
         /* no matter if they return 0: PQ then transparently fallbacks to full result fetching */
@@ -516,7 +572,7 @@ stmt_retry:
 
     if (!pgsql_result_status_ok(status)) {
         pdo_pgsql_error_stmt(stmt, status, pdo_pgsql_sqlstate(S->result));
-        return 0;
+        goto cleanup;
     }
 
     /* A re-executed statement may return more columns than the first time, so
@@ -545,7 +601,21 @@ stmt_retry:
         swow_pdo_pgsql_close_lob_streams(stmt->dbh);
     }
 
-    return 1;
+    ret = 1;
+
+cleanup:
+#if PHP_VERSION_ID < 80100
+    if (active_query_string != NULL) {
+        efree(active_query_string);
+    }
+#else
+    if (active_query_string != NULL) {
+        zend_string_release(active_query_string);
+    }
+#endif
+    pgsql_stmt_clear_param_strings(S);
+    S->in_execution = false;
+    return ret;
 }
 
 static int pgsql_stmt_param_hook(pdo_stmt_t *stmt, struct pdo_bound_param_data *param,
@@ -553,9 +623,27 @@ static int pgsql_stmt_param_hook(pdo_stmt_t *stmt, struct pdo_bound_param_data *
 {
     pdo_pgsql_stmt *S = (pdo_pgsql_stmt*)stmt->driver_data;
 
+    if (event_type != PDO_PARAM_EVT_FREE && UNEXPECTED(S->in_execution || S->in_param_hook)) {
+        zend_throw_error(NULL, "Cannot modify or execute a PDOStatement while it is already executing");
+        return 0;
+    }
+
     if (stmt->supports_placeholders == PDO_PLACEHOLDER_NAMED && param->is_param) {
         switch (event_type) {
             case PDO_PARAM_EVT_FREE:
+                if (!S->in_execution && !S->in_param_hook &&
+                    param->paramno >= 0 && (uint32_t) param->paramno < S->param_count) {
+                    if (S->param_strings && S->param_strings[param->paramno] != NULL) {
+                        zend_string_release(S->param_strings[param->paramno]);
+                        S->param_strings[param->paramno] = NULL;
+                    }
+                    if (S->param_values != NULL) {
+                        S->param_values[param->paramno] = NULL;
+                    }
+                    if (S->param_lengths != NULL) {
+                        S->param_lengths[param->paramno] = 0;
+                    }
+                }
                 if (param->driver_data) {
                     efree(param->driver_data);
                 }
@@ -600,8 +688,21 @@ static int pgsql_stmt_param_hook(pdo_stmt_t *stmt, struct pdo_bound_param_data *
                     pdo_pgsql_error_stmt_msg(stmt, 0, "HY093", "parameter was not defined");
                     return 0;
                 }
-                CAT_FALLTHROUGH;
+                return 1;
             case PDO_PARAM_EVT_EXEC_POST:
+                if (S->param_strings && param->paramno >= 0 &&
+                    (uint32_t) param->paramno < S->param_count &&
+                    S->param_strings[param->paramno] != NULL) {
+                    zend_string_release(S->param_strings[param->paramno]);
+                    S->param_strings[param->paramno] = NULL;
+                    if (S->param_values != NULL) {
+                        S->param_values[param->paramno] = NULL;
+                    }
+                    if (S->param_lengths != NULL) {
+                        S->param_lengths[param->paramno] = 0;
+                    }
+                }
+                return 1;
             case PDO_PARAM_EVT_FETCH_PRE:
             case PDO_PARAM_EVT_FETCH_POST:
                 /* work is handled by EVT_NORMALIZE */
@@ -612,28 +713,18 @@ static int pgsql_stmt_param_hook(pdo_stmt_t *stmt, struct pdo_bound_param_data *
                     return 1;
                 }
                 if (!S->param_values) {
-                    S->param_values = ecalloc(
-                            zend_hash_num_elements(stmt->bound_param_map),
-                            sizeof(char*));
-                    S->param_lengths = ecalloc(
-                            zend_hash_num_elements(stmt->bound_param_map),
-                            sizeof(int));
-                    S->param_formats = ecalloc(
-                            zend_hash_num_elements(stmt->bound_param_map),
-                            sizeof(int));
-                    S->param_types = ecalloc(
-                            zend_hash_num_elements(stmt->bound_param_map),
-                            sizeof(Oid));
+                    uint32_t param_count = zend_hash_num_elements(stmt->bound_param_map);
+                    S->param_count = param_count;
+                    S->param_values = ecalloc(param_count, sizeof(char*));
+                    S->param_strings = ecalloc(param_count, sizeof(zend_string*));
+                    S->param_oids = ecalloc(param_count, sizeof(Oid));
+                    S->param_lengths = ecalloc(param_count, sizeof(int));
+                    S->param_formats = ecalloc(param_count, sizeof(int));
+                    S->param_types = ecalloc(param_count, sizeof(Oid));
                 }
-                if (param->paramno >= 0) {
+                if (param->paramno >= 0 && (uint32_t) param->paramno < S->param_count) {
                     zval *parameter;
-
-                    /*
-                    if (param->paramno >= zend_hash_num_elements(stmt->bound_params)) {
-                        pdo_raise_impl_error(stmt->dbh, stmt, "HY093", "parameter was not defined");
-                        return 0;
-                    }
-                    */
+                    S->in_param_hook = true;
 
                     if (Z_ISREF(param->parameter)) {
                         parameter = Z_REFVAL(param->parameter);
@@ -648,17 +739,17 @@ static int pgsql_stmt_param_hook(pdo_stmt_t *stmt, struct pdo_bound_param_data *
                         if (stm) {
                             if (php_stream_is(stm, &swow_pdo_pgsql_lob_stream_ops)) {
                                 struct pdo_pgsql_lob_self *self = (struct pdo_pgsql_lob_self*)stm->abstract;
-                                pdo_pgsql_bound_param *P = param->driver_data;
 
-                                if (P == NULL) {
-                                    P = ecalloc(1, sizeof(*P));
-                                    param->driver_data = P;
+                                S->param_oids[param->paramno] = htonl(self->oid);
+                                if (S->param_strings[param->paramno] != NULL) {
+                                    zend_string_release(S->param_strings[param->paramno]);
+                                    S->param_strings[param->paramno] = NULL;
                                 }
-                                P->oid = htonl(self->oid);
-                                S->param_values[param->paramno] = (char*)&P->oid;
-                                S->param_lengths[param->paramno] = sizeof(P->oid);
+                                S->param_values[param->paramno] = (char*)&S->param_oids[param->paramno];
+                                S->param_lengths[param->paramno] = sizeof(S->param_oids[param->paramno]);
                                 S->param_formats[param->paramno] = 1;
                                 S->param_types[param->paramno] = OIDOID;
+                                S->in_param_hook = false;
                                 return 1;
                             } else {
                                 zend_string *str = php_stream_copy_to_mem(stm, PHP_STREAM_COPY_ALL, 0);
@@ -668,40 +759,72 @@ static int pgsql_stmt_param_hook(pdo_stmt_t *stmt, struct pdo_bound_param_data *
                                 } else {
                                     ZVAL_EMPTY_STRING(parameter);
                                 }
+                                if (UNEXPECTED(EG(exception))) {
+                                    S->in_param_hook = false;
+                                    return 0;
+                                }
                             }
                         } else {
                             /* expected a stream resource */
+                            S->in_param_hook = false;
                             pdo_pgsql_error_stmt(stmt, PGRES_FATAL_ERROR, "HY105");
                             return 0;
                         }
+                    }
+
+                    if (S->param_strings[param->paramno] != NULL) {
+                        zend_string_release(S->param_strings[param->paramno]);
+                        S->param_strings[param->paramno] = NULL;
+                        S->param_values[param->paramno] = NULL;
+                        S->param_lengths[param->paramno] = 0;
                     }
 
                     if (PDO_PARAM_TYPE(param->param_type) == PDO_PARAM_NULL ||
                             Z_TYPE_P(parameter) == IS_NULL) {
                         S->param_values[param->paramno] = NULL;
                         S->param_lengths[param->paramno] = 0;
+                        S->param_formats[param->paramno] = 0;
+                        S->param_types[param->paramno] = 0;
                     } else if (Z_TYPE_P(parameter) == IS_FALSE || Z_TYPE_P(parameter) == IS_TRUE) {
                         S->param_values[param->paramno] = (char *) (Z_TYPE_P(parameter) == IS_TRUE ? "t" : "f");
                         S->param_lengths[param->paramno] = 1;
                         S->param_formats[param->paramno] = 0;
                     } else {
+                        zend_string *param_str;
 // diff since php/php-src@422d1665a2a744421b5911cbe8541370509bc4f5
 #if PHP_VERSION_ID < 80100
                         convert_to_string_ex(parameter);
 #else
                         convert_to_string(parameter);
 #endif // PHP_VERSION_ID < 80100
-                        S->param_values[param->paramno] = Z_STRVAL_P(parameter);
-                        S->param_lengths[param->paramno] = (int)Z_STRLEN_P(parameter);
+                        if (UNEXPECTED(EG(exception))) {
+                            S->in_param_hook = false;
+                            return 0;
+                        }
+                        if (UNEXPECTED(Z_STRLEN_P(parameter) > INT_MAX)) {
+                            S->in_param_hook = false;
+                            pdo_pgsql_error_stmt_msg(stmt, 0, "22026", "parameter string length exceeds INT_MAX");
+                            return 0;
+                        }
+                        /* Retain the string across asynchronous cat_pq_prepare / cat_pq_exec yields */
+                        param_str = zend_string_copy(Z_STR_P(parameter));
+                        S->param_strings[param->paramno] = param_str;
+                        S->param_values[param->paramno] = ZSTR_VAL(param_str);
+                        S->param_lengths[param->paramno] = (int) ZSTR_LEN(param_str);
                         S->param_formats[param->paramno] = 0;
                     }
 
-                    if (PDO_PARAM_TYPE(param->param_type) == PDO_PARAM_LOB) {
+                    if (PDO_PARAM_TYPE(param->param_type) == PDO_PARAM_LOB &&
+                            Z_TYPE_P(parameter) != IS_NULL) {
                         S->param_types[param->paramno] = 0;
                         S->param_formats[param->paramno] = 1;
                     } else {
                         S->param_types[param->paramno] = 0;
                     }
+                    S->in_param_hook = false;
+                } else {
+                    pdo_pgsql_error_stmt_msg(stmt, 0, "HY093", "parameter was not defined");
+                    return 0;
                 }
                 break;
         }
