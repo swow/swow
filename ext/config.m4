@@ -747,14 +747,16 @@ EOF
         ],
         [solaris*], [
           SWOW_UV_CFLAGS="${SWOW_UV_CFLAGS} -D__EXTENSIONS__"
-          SWOW_UV_CFLAGS="${SWOW_UV_CFLAGS} -D_XOPEN_SOURCE=500"
+          SWOW_UV_CFLAGS="${SWOW_UV_CFLAGS} -D_XOPEN_SOURCE=600"
           SWOW_UV_CFLAGS="${SWOW_UV_CFLAGS} -D_REENTRANT"
-          PHP_ADD_LIBRARY(kstat)
-          PHP_ADD_LIBRARY(nsl)
-          PHP_ADD_LIBRARY(sendfile)
-          PHP_ADD_LIBRARY(socket)
+          SWOW_CAT_CFLAGS="${SWOW_CAT_CFLAGS} -D__EXTENSIONS__ -D_XOPEN_SOURCE=600 -D_REENTRANT"
+          PHP_ADD_LIBRARY(kstat, 1, SWOW_SHARED_LIBADD)
+          PHP_ADD_LIBRARY(nsl, 1, SWOW_SHARED_LIBADD)
+          PHP_ADD_LIBRARY(sendfile, 1, SWOW_SHARED_LIBADD)
+          PHP_ADD_LIBRARY(socket, 1, SWOW_SHARED_LIBADD)
           SWOW_ADD_SOURCES(deps/libcat/deps/libuv/src/unix,
             sunos.c \
+            random-getrandom.c \
             no-proctitle.c, SWOW_UV_INCLUDES, SWOW_UV_CFLAGS)
         ],
         [haiku*], [
