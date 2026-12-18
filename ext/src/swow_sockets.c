@@ -190,21 +190,19 @@ static zend_long swow_sockets_flags_from_args(zend_execute_data *execute_data, u
     return Z_TYPE_P(arg) == IS_LONG ? Z_LVAL_P(arg) : 0;
 }
 
-/* Run the native function on the socket in non-blocking mode: nothing else runs meanwhile */
+/* Run the native function on the socket in non-blocking mode. Leave O_NONBLOCK
+ * enabled afterwards (matching swow_stream_wait_fd_ex(..., false)) because a
+ * prefork child shares the open file description and clearing O_NONBLOCK would
+ * drop a concurrent accept() in another process into a blocking syscall. */
 static void swow_sockets_call_nonblocking(php_socket *sock, zif_handler handler, INTERNAL_FUNCTION_PARAMETERS)
 {
     php_socket_t fd = sock->bsd_socket;
     int flags = fcntl(fd, F_GETFL);
-    bool toggle = flags != -1 && !(flags & O_NONBLOCK);
 
-    if (toggle) {
+    if (flags != -1 && !(flags & O_NONBLOCK)) {
         (void) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
     handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
-    /* the native function may have closed or replaced nothing, but check the descriptor */
-    if (toggle && sock->bsd_socket == fd) {
-        (void) fcntl(fd, F_SETFL, flags);
-    }
 }
 
 /* {{{ reads and writes */
@@ -632,7 +630,6 @@ static PHP_FUNCTION(swow_socket_sendmsg)
 static PHP_FUNCTION(swow_socket_accept)
 {
     php_socket *sock = swow_sockets_from_args(execute_data);
-    int listening_flags;
 
     if (sock == NULL || !swow_sockets_is_blocking(sock)) {
         swow_original_socket_accept(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -640,10 +637,10 @@ static PHP_FUNCTION(swow_socket_accept)
     }
     /* Processes of a prefork server wait on the same listening socket, and another one may
      * take the connection between the wake-up and the accept(): it is tried again then. */
-    listening_flags = fcntl(sock->bsd_socket, F_GETFL);
     swow_sockets_call_waiting(sock, POLLIN, swow_original_socket_accept, INTERNAL_FUNCTION_PARAM_PASSTHRU);
-    if (Z_TYPE_P(return_value) == IS_OBJECT && listening_flags != -1 && !(listening_flags & O_NONBLOCK)) {
-        /* BSD systems copy O_NONBLOCK of the listening socket to the accepted one */
+    if (Z_TYPE_P(return_value) == IS_OBJECT) {
+        /* BSD systems copy O_NONBLOCK of the listening socket to the accepted one;
+         * use sock->blocking (true here) rather than fcntl(F_GETFL) on the listening fd */
         php_socket *new_sock = Z_SOCKET_P(return_value);
         int flags = fcntl(new_sock->bsd_socket, F_GETFL);
         if (flags != -1 && (flags & O_NONBLOCK)) {
