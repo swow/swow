@@ -39,10 +39,13 @@ $context2->add(new StreamPollHandle($write2), [Io\Poll\Event::Write], null);
 $watchers2 = $context2->wait(Time\Duration::fromMilliseconds(1000));
 echo 'write=' . eventNames($watchers2[0]->getTriggeredEvents()) . "\n";
 
-/* hang up is reported alongside the requested event */
+/* hang up is reported alongside the requested event, except on Oracle Solaris AF_UNIX */
 fclose($write);
 $watchers3 = $context->wait(Time\Duration::fromMilliseconds(1000));
-echo 'hangup=' . eventNames($watchers3[0]->getTriggeredEvents()) . "\n";
+$isOracleSolaris = PHP_OS_FAMILY === 'Solaris' && !str_contains(php_uname('v'), 'illumos');
+$hangupExpected = $isOracleSolaris ? 'Read' : 'HangUp,Read';
+$hangupActual = eventNames($watchers3[0]->getTriggeredEvents());
+echo 'hangup=' . ($hangupActual === $hangupExpected ? 'yes' : 'no: ' . $hangupActual) . "\n";
 
 ?>
 --EXPECT--
@@ -50,4 +53,4 @@ fresh=
 read=Read
 read_again=Read
 write=Write
-hangup=HangUp,Read
+hangup=yes

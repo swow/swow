@@ -30,19 +30,27 @@ function triggered(array $events, callable $closePeer): string
     return implode('|', $names);
 }
 
-/* A caller that did not ask for ReadHangUp never sees it */
-echo 'read_only_full=' . triggered(
+/* A caller that did not ask for ReadHangUp never sees it. Oracle Solaris
+ * AF_UNIX stream sockets report peer close as POLLIN without POLLHUP */
+$isIllumos = PHP_OS_FAMILY === 'Solaris' && str_contains(php_uname('v'), 'illumos');
+$isOracleSolaris = PHP_OS_FAMILY === 'Solaris' && !$isIllumos;
+$read_only_expected = $isOracleSolaris ? 'Read' : 'HangUp|Read';
+$read_only_actual = triggered(
     [Io\Poll\Event::Read],
-    static fn($peer) => fclose($peer)) . "\n";
+    static fn($peer) => fclose($peer));
+echo 'read_only_full=' . ($read_only_actual === $read_only_expected ? 'yes' : 'no: ' . $read_only_actual) . "\n";
 
 /* ReadHangUp has to be requested. The loop reports a half close and a full
  * close as the same disconnect, so the half close also carries HangUp */
-echo 'read_hangup_full=' . triggered(
+$read_hangup_expected = $isOracleSolaris ? 'Read' : 'HangUp|Read|ReadHangUp';
+$read_hangup_full = triggered(
     [Io\Poll\Event::Read, Io\Poll\Event::ReadHangUp],
-    static fn($peer) => fclose($peer)) . "\n";
-echo 'read_hangup_half=' . triggered(
+    static fn($peer) => fclose($peer));
+echo 'read_hangup_full=' . ($read_hangup_full === $read_hangup_expected ? 'yes' : 'no: ' . $read_hangup_full) . "\n";
+$read_hangup_half = triggered(
     [Io\Poll\Event::Read, Io\Poll\Event::ReadHangUp],
-    static fn($peer) => stream_socket_shutdown($peer, STREAM_SHUT_WR)) . "\n";
+    static fn($peer) => stream_socket_shutdown($peer, STREAM_SHUT_WR));
+echo 'read_hangup_half=' . ($read_hangup_half === $read_hangup_expected ? 'yes' : 'no: ' . $read_hangup_half) . "\n";
 
 /* Report the triggered events of a watcher on the sending end after the peer
  * closes all or part of its side */
@@ -71,7 +79,7 @@ function triggered_write(array $events, callable $closePeer, bool $writeFirst = 
  * on the write filter, so the watcher sees HangUp. kqueue reports EV_EOF only on
  * its read filter, so macOS and the BSDs never see it. FIXME: libcat could watch
  * the read filter of a write watcher to recover it there */
-$write_expected = in_array(PHP_OS_FAMILY, ['Linux', 'Windows'], true)
+$write_expected = ($isIllumos || in_array(PHP_OS_FAMILY, ['Linux', 'Windows'], true))
     ? ['HangUp', 'Write']
     : ['Write'];
 $write_actual = explode('|', triggered_write(
@@ -87,9 +95,9 @@ echo 'write_matches=' . ($write_actual === $write_expected ? 'yes' : 'no: ' . im
  * EV_ERROR on its write filter, so the watcher sees Write. The Windows AFD poll
  * reports neither the disconnect nor an error either, which leaves Write. Both
  * of those cannot tell this close from an ordinary writable socket */
-$reset_expected = in_array(PHP_OS_FAMILY, ['Linux', 'BSD', 'Solaris'], true)
-    ? ['Error']
-    : ['Write'];
+$reset_expected = $isIllumos
+    ? ['HangUp', 'Write']
+    : ((new Io\Poll\Context())->getBackend() === Io\Poll\Backend::Epoll ? ['Error'] : ['Write']);
 $reset_actual = explode('|', triggered_write(
     [Io\Poll\Event::Write],
     static fn($peer) => fclose($peer),
@@ -99,8 +107,8 @@ echo 'write_over_unread_data=' . ($reset_actual === $reset_expected ? 'yes' : 'n
 
 ?>
 --EXPECT--
-read_only_full=HangUp|Read
-read_hangup_full=HangUp|Read|ReadHangUp
-read_hangup_half=HangUp|Read|ReadHangUp
+read_only_full=yes
+read_hangup_full=yes
+read_hangup_half=yes
 write_matches=yes
 write_over_unread_data=yes

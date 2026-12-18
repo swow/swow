@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace Swow\Tests\IoPoll;
 
+use Io\Poll\Backend;
 use Io\Poll\Context;
 use Io\Poll\Event;
 use Io\Poll\FailedHandleAddException;
@@ -26,8 +27,9 @@ use function fclose;
 use function feof;
 use function fread;
 use function fwrite;
-use function in_array;
 use function msleep;
+use function php_uname;
+use function str_contains;
 use function stream_socket_client;
 use function Swow\TestUtils\createSocketPair;
 
@@ -100,13 +102,12 @@ final class WatcherTest extends TestCase
 
         $this->assertCount(1, $watchers);
         $this->assertSame($watcher, $watchers[0]);
-        if (in_array(PHP_OS_FAMILY, ['Linux', 'BSD', 'Solaris'], true)) {
-            /* epoll, and the poll behind the BSDs and Solaris, carry the
-             * connection error for the descriptor */
+        if ($context->getBackend() === Backend::Epoll) {
+            /* epoll carries the connection error for the descriptor */
             $this->assertTrue($watchers[0]->hasTriggered(Event::Error));
         } else {
-            /* kqueue reports the refused connection as writable and never sets
-             * its error flag, and the Windows AFD poll has no error state at all */
+            /* kqueue, Event Ports, and the Windows AFD poll report the refused
+             * connection as writable without setting an error flag */
             $this->assertTrue($watchers[0]->hasTriggered(Event::Write));
         }
 
@@ -129,7 +130,11 @@ final class WatcherTest extends TestCase
 
         $this->assertCount(1, $watchers);
         $this->assertSame($watcher, $watchers[0]);
-        $this->assertTrue($watchers[0]->hasTriggered(Event::HangUp));
+        if (PHP_OS_FAMILY === 'Solaris' && !str_contains(php_uname('v'), 'illumos')) {
+            $this->assertTrue($watchers[0]->hasTriggered(Event::Read));
+        } else {
+            $this->assertTrue($watchers[0]->hasTriggered(Event::HangUp));
+        }
         $this->assertSame('', fread($read, 1));
         $this->assertTrue(feof($read));
 
