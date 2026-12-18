@@ -546,7 +546,7 @@ final class timing
  */
 function runSession(int $number, Tk $monitor, array $env, string $root, array &$detail): array
 {
-    $run = new TimingRun($monitor, $env, $root);
+    $run = new timing($monitor, $env, $root);
     $run->start();
     try {
         $run->discover();
