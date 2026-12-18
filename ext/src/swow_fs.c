@@ -263,13 +263,13 @@ struct _swow_fs_stat_ex_s {
     int ret;
     const wchar_t *pathw;
     size_t len;
-    zend_stat_t *statbuf;
+    zend_stat_t statbuf;
     int use_lstat;
 };
 static void _swow_fs_stat_ex_cb(cat_data_t *ptr)
 {
     struct _swow_fs_stat_ex_s *data = (struct _swow_fs_stat_ex_s *) ptr;
-    data->ret = php_win32_ioutil_stat_ex_w(data->pathw, data->len, data->statbuf, data->use_lstat);
+    data->ret = php_win32_ioutil_stat_ex_w(data->pathw, data->len, &data->statbuf, data->use_lstat);
 }
 static void _swow_fs_stat_ex_free(cat_data_t *ptr)
 {
@@ -286,24 +286,30 @@ static void _swow_fs_stat_ex_free(cat_data_t *ptr)
 struct _swow_fs_fstat_s {
     int ret;
     int fd;
-    zend_stat_t *statbuf;
+    zend_stat_t statbuf;
 };
 static void _swow_fs_fstat_cb(cat_data_t *ptr)
 {
     struct _swow_fs_fstat_s *data = (struct _swow_fs_fstat_s *) ptr;
-    data->ret = php_win32_ioutil_fstat(data->fd, data->statbuf);
+    data->ret = php_win32_ioutil_fstat(data->fd, &data->statbuf);
 }
 static inline int swow_fs_fstat(int fd, zend_stat_t *statbuf)
 {
     struct _swow_fs_fstat_s *data = cat_malloc(sizeof(*data));
+    int ret;
     data->ret = -1;
     data->fd = fd;
-    data->statbuf = statbuf;
+    memset(&data->statbuf, 0, sizeof(data->statbuf));
     if (!cat_work(CAT_WORK_KIND_FAST_IO, _swow_fs_fstat_cb, cat_free_function, data, CAT_TIMEOUT_FOREVER)) {
-        data->ret = -1;
+        UPDATE_ERRNO_FROM_CAT();
+        return -1;
+    }
+    ret = data->ret;
+    if (ret == 0) {
+        *statbuf = data->statbuf;
     }
     UPDATE_ERRNO_FROM_CAT();
-    return data->ret;
+    return ret;
 }
 #else
 static inline int swow_fs_fstat(int fd, zend_stat_t *statbuf)
@@ -327,16 +333,22 @@ static inline int swow_fs_stat_mock(const char *path, zend_stat_t *statbuf, int 
         return -1;
     }
     struct _swow_fs_stat_ex_s *data = cat_malloc(sizeof(*data));
+    int ret;
     data->ret = -1;
     data->pathw = pathw;
     data->len = pathw_len;
-    data->statbuf = statbuf;
+    memset(&data->statbuf, 0, sizeof(data->statbuf));
     data->use_lstat = use_lstat;
     if (!cat_work(CAT_WORK_KIND_FAST_IO, _swow_fs_stat_ex_cb, _swow_fs_stat_ex_free, data, CAT_TIMEOUT_FOREVER)) {
-        data->ret = -1;
+        UPDATE_ERRNO_FROM_CAT();
+        return -1;
+    }
+    ret = data->ret;
+    if (ret == 0) {
+        *statbuf = data->statbuf;
     }
     UPDATE_ERRNO_FROM_CAT();
-    return data->ret;
+    return ret;
 #else // PHP_WIN32
     // for unix-like
     // we use cat_fs_xstat then copy it
@@ -423,11 +435,12 @@ struct _swow_fs_open_s {
 #ifdef PHP_WIN32
     const wchar_t *pathw;
 #else
-    const char *path;
+    char *path;
 #endif
     int flags;
     mode_t mode;
     int error; // errno
+    bool claimed;
 };
 static void _swow_fs_open_cb(cat_data_t *ptr)
 {
@@ -443,11 +456,18 @@ static void _swow_fs_open_cb(cat_data_t *ptr)
 static void _swow_fs_open_free(cat_data_t *ptr)
 {
     struct _swow_fs_open_s *data = (struct _swow_fs_open_s *) ptr;
+    if (!data->claimed && data->ret >= 0) {
+#ifdef PHP_WIN32
+        _close(data->ret);
+#else
+        close(data->ret);
+#endif
+    }
 #ifdef PHP_WIN32
     free((void *) data->pathw);
 #else
-    /* the worker may outlive a canceled waiter, so the path is a copy */
-    efree((void *) data->path);
+    /* The worker may outlive a canceled waiter, so the path is a copy */
+    cat_free(data->path);
 #endif
     cat_free(data);
 }
@@ -458,6 +478,7 @@ static inline int swow_fs_open(const char *path, int flags, ...)
     data->flags = flags;
     data->mode = 0666;
     data->error = 0;
+    data->claimed = false;
 #ifdef PHP_WIN32
     size_t pathw_len;
     data->pathw = php_win32_ioutil_conv_any_to_w(path, PHP_WIN32_CP_IGNORE_LEN, &pathw_len);
@@ -476,7 +497,7 @@ static inline int swow_fs_open(const char *path, int flags, ...)
 #else
     /* The worker outlives a canceled waiter, and callers pass stack paths
      * (e.g. _swow_stream_fopen passes a local realpath buffer) */
-    data->path = estrdup(path);
+    data->path = cat_strdup(path);
 #endif
 
     if (flags & CAT_FS_OPEN_FLAG_CREAT) {
@@ -490,8 +511,9 @@ static inline int swow_fs_open(const char *path, int flags, ...)
     data->error = errno;
     if (!cat_work(CAT_WORK_KIND_FAST_IO, _swow_fs_open_cb, _swow_fs_open_free, data, CAT_TIMEOUT_FOREVER)) {
         UPDATE_ERRNO_FROM_CAT();
-        data->ret = -1;
+        return -1;
     }
+    data->claimed = true;
     errno = data->error;
 
     return data->ret;
@@ -613,18 +635,6 @@ static inline const char *swow_vcwd_path(const char *path, int flags)
 #endif // VIRTUAL_DIR
 
 // one-shot use here, only needs one form
-static inline int swow_virtual_open(const char *path, int flags)
-{
-    int ret;
-    SWOW_VCWD_WRAP(path, real_path, CWD_FILEPATH, {
-        ret = -1;
-    }, {
-        ret = cat_fs_open(real_path, flags);
-    });
-    return ret;
-}
-
-#ifdef PHP_WIN32
 static inline int swow_virtual_open_mode(const char *path, int flags, mode_t mode)
 {
     int ret;
@@ -635,7 +645,6 @@ static inline int swow_virtual_open_mode(const char *path, int flags, mode_t mod
     });
     return ret;
 }
-#endif
 
 static inline int swow_virtual_unlink(const char *path)
 {
@@ -707,11 +716,21 @@ static inline int swow_virtual_lstat(const char *path, zend_stat_t *statbuf)
 
 static inline int swow_virtual_utime(const char *path, struct utimbuf *buf)
 {
+    time_t actime, modtime;
     int ret;
+
+    if (buf != NULL) {
+        actime = buf->actime;
+        modtime = buf->modtime;
+    } else {
+        /* a touch without a time argument asks for the current time */
+        actime = modtime = time(NULL);
+    }
+
     SWOW_VCWD_WRAP(path, real_path, CWD_REALPATH, {
         ret = -1;
     }, {
-        ret = cat_fs_utime(real_path, buf->actime, buf->modtime);
+        ret = cat_fs_utime(real_path, actime, modtime);
     });
     return ret;
 }
@@ -1520,11 +1539,27 @@ static void swow_fs_pclose_job_run(cat_data_t *data)
 
     errno = 0;
     job->ret = pclose(job->file);
+    job->file = NULL;
     job->error = errno;
+}
+
+static void swow_fs_pclose_job_free(cat_data_t *data)
+{
+    swow_fs_pclose_job_t *job = (swow_fs_pclose_job_t *) data;
+
+    if (UNEXPECTED(job->file != NULL)) {
+        (void) pclose(job->file);
+    }
+    cat_free(job);
 }
 
 static int swow_fs_pclose(FILE *file)
 {
+    if (UNEXPECTED(SWOW_G(runtime_state) != SWOW_RUNTIME_STATE_RUNNING || cat_coroutine_switch_denied())) {
+        errno = 0;
+        return pclose(file);
+    }
+
     /* allocated and freed on the PHP thread, the worker only fills it */
     swow_fs_pclose_job_t *job = (swow_fs_pclose_job_t *) cat_malloc(sizeof(*job));
     int ret;
@@ -1532,8 +1567,7 @@ static int swow_fs_pclose(FILE *file)
     job->file = file;
     job->ret = -1;
     job->error = 0;
-    if (!cat_work(CAT_WORK_KIND_SLOW_IO, swow_fs_pclose_job_run, cat_free_function, job, CAT_TIMEOUT_FOREVER)) {
-        /* the coroutine gave up waiting; the worker still closes the pipe and reaps the child */
+    if (!cat_work(CAT_WORK_KIND_SLOW_IO, swow_fs_pclose_job_run, swow_fs_pclose_job_free, job, CAT_TIMEOUT_FOREVER)) {
         UPDATE_ERRNO_FROM_CAT();
         return -1;
     }
@@ -1574,6 +1608,7 @@ static int swow_stdiop_fs_close(php_stream *stream, int close_handle)
 #endif
 
     if (close_handle) {
+        bool sync_close = UNEXPECTED(SWOW_G(runtime_state) != SWOW_RUNTIME_STATE_RUNNING || cat_coroutine_switch_denied());
 #ifndef PHP_WIN32
         /* another coroutine may still wait for this descriptor */
         if (data->file) {
@@ -1592,19 +1627,35 @@ static int swow_stdiop_fs_close(php_stream *stream, int close_handle)
                 }
 #endif
             } else {
-                ret = cat_fs_fclose(data->file);
+                if (sync_close) {
+                    ret = fclose(data->file);
+                } else {
+                    ret = cat_fs_fclose(data->file);
+                }
                 data->file = NULL;
             }
         } else if (data->fd != -1) {
-            ret = cat_fs_close(data->fd);
-            UPDATE_ERRNO_FROM_CAT();
+            if (sync_close) {
+#ifdef PHP_WIN32
+                ret = _close(data->fd);
+#else
+                ret = close(data->fd);
+#endif
+            } else {
+                ret = cat_fs_close(data->fd);
+                UPDATE_ERRNO_FROM_CAT();
+            }
             data->fd = -1;
         } else {
             return 0; /* everything should be closed already -> success */
         }
         if (data->temp_name) {
-            cat_fs_unlink(ZSTR_VAL(data->temp_name));
-            UPDATE_ERRNO_FROM_CAT();
+            if (sync_close) {
+                VCWD_UNLINK(ZSTR_VAL(data->temp_name));
+            } else {
+                cat_fs_unlink(ZSTR_VAL(data->temp_name));
+                UPDATE_ERRNO_FROM_CAT();
+            }
             /* temporary streams are never persistent */
             zend_string_release_ex(data->temp_name, 0);
             data->temp_name = NULL;
@@ -2159,6 +2210,40 @@ static ssize_t swow_plain_files_dirstream_read(php_stream *stream, char *buf, si
 
 static int swow_plain_files_dirstream_close(php_stream *stream, int close_handle)
 {
+    if (UNEXPECTED(SWOW_G(runtime_state) != SWOW_RUNTIME_STATE_RUNNING || cat_coroutine_switch_denied())) {
+#ifndef PHP_WIN32
+        uv_dir_t *uv_dir = (uv_dir_t *) stream->abstract;
+        int ret = 0;
+
+        if (uv_dir == NULL) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (uv_dir->dir != NULL) {
+            ret = closedir(uv_dir->dir);
+        }
+        free(uv_dir);
+        return ret;
+#else
+        struct {
+            HANDLE dir;
+            cat_bool_t rewind;
+        } *win_dir = stream->abstract;
+        int ret = 0;
+
+        if (win_dir == NULL) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (win_dir->dir != INVALID_HANDLE_VALUE && !CloseHandle(win_dir->dir)) {
+            errno = EIO;
+            ret = -1;
+        }
+        free(win_dir);
+        return ret;
+#endif
+    }
+
     int ret = cat_fs_closedir((cat_dir_t*)stream->abstract);
     UPDATE_ERRNO_FROM_CAT();
     return ret;
@@ -2700,7 +2785,7 @@ static int swow_plain_files_metadata(php_stream_wrapper *wrapper, const char *ur
         case PHP_STREAM_META_TOUCH:
             newtime = (struct utimbuf *)value;
             if (swow_virtual_access(url, F_OK) != 0) {
-                int fd = swow_virtual_open(url, O_TRUNC | O_CREAT);
+                int fd = swow_virtual_open_mode(url, CAT_FS_OPEN_FLAG_WRONLY | CAT_FS_OPEN_FLAG_CREAT | CAT_FS_OPEN_FLAG_TRUNC, 0666);
                 if (fd < 0) {
                     swow_stream_wrapper_warn(wrapper, context, REPORT_ERRORS,
                         PermissionDenied, "Unable to create file %s because %s",
