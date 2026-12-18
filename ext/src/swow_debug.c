@@ -463,9 +463,19 @@ static PHP_FUNCTION(Swow_Debug_block)
     /* Use native sleep to block the thread (not hooked by Swow coroutine scheduler)
      * This simulates a real syscall blocking scenario for testing watchdog functionality */
 #ifdef PHP_WIN32
-    Sleep((DWORD)timeout);
+    while (timeout > 0) {
+        DWORD slice = (zend_ulong) timeout > (zend_ulong) MAXDWORD ? MAXDWORD : (DWORD) timeout;
+        Sleep(slice);
+        timeout -= (zend_long) slice;
+    }
 #else
-    usleep((useconds_t)(timeout * 1000)); // convert milliseconds to microseconds
+    struct timespec ts = {
+        .tv_sec = (time_t) (timeout / 1000),
+        .tv_nsec = (long) ((timeout % 1000) * 1000000),
+    };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+        /* retry interrupted sleep */
+    }
 #endif
 }
 
@@ -503,7 +513,12 @@ static PHP_FUNCTION(Swow_Debug_registerExtendedStatementHandler)
 
     ZVAL_PTR(&z_fcall, &fcall);
     handler = swow_utils_handler_create(&z_fcall);
-    ZEND_ASSERT(handler != NULL);
+    if (UNEXPECTED(handler == NULL)) {
+        if (!EG(exception)) {
+            swow_throw_exception_with_last(swow_exception_ce);
+        }
+        RETURN_THROWS();
+    }
 
     swow_utils_handler_push_back_to(handler, &SWOW_DEBUG_G(extended_statement_handlers));
 
@@ -550,15 +565,62 @@ static bool swow_debug_call_extended_statement_handlers(void)
 
     s_coroutine->coroutine.flags |= SWOW_COROUTINE_FLAG_DEBUGGING;
 
+    /* Copy the current handler pointers and retain each object so a callback
+     * can remove itself or another handler without freeing the active node */
+    swow_utils_handler_t *stack_handlers[8];
+    swow_utils_handler_t **handlers = stack_handlers;
+    size_t count = 0;
+    size_t capacity = CAT_ARRAY_SIZE(stack_handlers);
+
     CAT_QUEUE_FOREACH_DATA_START(&SWOW_DEBUG_G(extended_statement_handlers), swow_utils_handler_t, node, handler) {
-        (void) zend_call_function(&fci, &handler->fcall.fcc);
-        zval_ptr_dtor(&retval);
-        if (EG(exception) != NULL) {
-            break;
+        if (UNEXPECTED(count == capacity)) {
+            capacity *= 2;
+            if (handlers == stack_handlers) {
+                handlers = (swow_utils_handler_t **) safe_emalloc(capacity, sizeof(*handlers), 0);
+                memcpy(handlers, stack_handlers, count * sizeof(*handlers));
+            } else {
+                handlers = (swow_utils_handler_t **) safe_erealloc(handlers, capacity, sizeof(*handlers), 0);
+            }
         }
+        GC_ADDREF(&handler->std);
+        handlers[count++] = handler;
     } CAT_QUEUE_FOREACH_DATA_END();
 
+    volatile bool bailout = false;
+    ZVAL_UNDEF(&retval);
+    zend_try {
+        for (size_t i = 0; i < count; i++) {
+            swow_utils_handler_t *handler = handlers[i];
+            if (cat_queue_empty(&handler->node)) {
+                continue;
+            }
+            ZVAL_UNDEF(&retval);
+            (void) swow_call_function_anyway(&fci, &handler->fcall.fcc);
+            zval tmp_retval;
+            ZVAL_COPY_VALUE(&tmp_retval, &retval);
+            ZVAL_UNDEF(&retval);
+            zval_ptr_dtor(&tmp_retval);
+            if (EG(exception) != NULL) {
+                break;
+            }
+        }
+    } zend_catch {
+        bailout = true;
+    } zend_end_try();
+    zval_ptr_dtor(&retval);
+
+    for (size_t i = 0; i < count; i++) {
+        zend_object_release(&handlers[i]->std);
+    }
+    if (UNEXPECTED(handlers != stack_handlers)) {
+        efree(handlers);
+    }
+
     s_coroutine->coroutine.flags ^= SWOW_COROUTINE_FLAG_DEBUGGING;
+
+    if (UNEXPECTED(bailout)) {
+        zend_bailout();
+    }
 
     return true;
 }
@@ -582,8 +644,49 @@ static void swow_debug_ext_stmt_interrupt_function(zend_execute_data *execute_da
         !(swow_coroutine_get_current()->coroutine.flags & SWOW_COROUTINE_FLAG_DEBUGGING)) {
         /* Re-arming vm_interrupt here can re-enter the VM without executing an
          * opcode. Pause sampling while callbacks run, then wait a full interval. */
+#if PHP_VERSION_ID < 80400
+        const zend_op *interrupted_opline = (EG(exception) == NULL &&
+            execute_data != NULL &&
+            execute_data->func != NULL &&
+            ZEND_USER_CODE(execute_data->func->common.type))
+            ? execute_data->opline
+            : NULL;
+#endif
         swow_debug_sampler_set_armed(false);
         (void) swow_debug_call_extended_statement_handlers();
+#if PHP_VERSION_ID < 80400
+        if (UNEXPECTED(EG(exception) != NULL) &&
+            interrupted_opline != NULL &&
+            (uintptr_t) interrupted_opline > (uintptr_t) execute_data->func->op_array.opcodes &&
+            (uintptr_t) interrupted_opline < (uintptr_t) (execute_data->func->op_array.opcodes + execute_data->func->op_array.last)) {
+            const zend_op_array *op_array = &execute_data->func->op_array;
+            const zend_op *prev_op = interrupted_opline - 1;
+            if ((prev_op->opcode == ZEND_DO_ICALL ||
+                 prev_op->opcode == ZEND_DO_UCALL ||
+                 prev_op->opcode == ZEND_DO_FCALL ||
+                 prev_op->opcode == ZEND_DO_FCALL_BY_NAME) &&
+                (prev_op->result_type & (IS_TMP_VAR | IS_VAR))) {
+                uint32_t op_num = (uint32_t) (interrupted_opline - op_array->opcodes);
+                uint32_t var_num = prev_op->result.var;
+                bool has_live_range = false;
+                for (int i = 0; i < op_array->last_live_range; i++) {
+                    const zend_live_range *range = &op_array->live_range[i];
+                    if ((range->var & ~ZEND_LIVE_MASK) == var_num &&
+                        range->start <= op_num && op_num < range->end) {
+                        has_live_range = true;
+                        break;
+                    }
+                }
+                if (!has_live_range) {
+                    zval *res = ZEND_CALL_VAR(execute_data, var_num);
+                    zval tmp;
+                    ZVAL_COPY_VALUE(&tmp, res);
+                    ZVAL_UNDEF(res);
+                    zval_ptr_dtor(&tmp);
+                }
+            }
+        }
+#endif
         if (cat_queue_empty(&SWOW_DEBUG_G(extended_statement_handlers))) {
             (void) swow_debug_sampler_stop();
         } else {
