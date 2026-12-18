@@ -26,6 +26,18 @@
  */
 
 #include "swow_iopoll.h"
+
+#if PHP_VERSION_ID < 80100
+
+zend_result swow_iopoll_module_init(INIT_FUNC_ARGS)
+{
+    (void) type;
+    (void) module_number;
+    return SUCCESS;
+}
+
+#else
+
 #include "swow_stream.h"
 
 #include "Zend/zend_enum.h"
@@ -205,6 +217,18 @@ static zend_always_inline swow_iopoll_watcher_t *swow_iopoll_watcher_from_object
 
 #define swow_iopoll_watcher_from_zv(zv) swow_iopoll_watcher_from_object(Z_OBJ_P(zv))
 
+/* a watcher whose stream is gone can not be polled any more */
+static zend_always_inline bool swow_iopoll_watcher_is_live(const swow_iopoll_watcher_t *watcher)
+{
+    const swow_iopoll_stream_handle_t *handle;
+
+    if (Z_TYPE(watcher->handle) != IS_OBJECT) {
+        return false;
+    }
+    handle = swow_iopoll_stream_handle_from_zv(&watcher->handle);
+    return swow_iopoll_stream_is_live(&handle->stream) && handle->fd == watcher->fd;
+}
+
 /* Context */
 
 struct swow_iopoll_context_s {
@@ -382,18 +406,22 @@ static void swow_iopoll_context_free_object(zend_object *obj)
     zval *zv;
 
     if (context->watchers != NULL) {
-        ZEND_HASH_FOREACH_VAL(context->watchers, zv) {
+        HashTable *watchers = context->watchers;
+        context->watchers = NULL;
+        ZEND_HASH_FOREACH_VAL(watchers, zv) {
             swow_iopoll_watcher_t *watcher;
             if (Z_TYPE_P(zv) != IS_OBJECT) {
                 continue;
             }
             watcher = swow_iopoll_watcher_from_zv(zv);
+            if (!swow_iopoll_watcher_is_live(watcher)) {
+                watcher->closed = true;
+            }
             watcher->active = false;
-            watcher->closed = true;
+            watcher->fd = CAT_OS_INVALID_FD;
             watcher->context = NULL;
         } ZEND_HASH_FOREACH_END();
-        zend_array_destroy(context->watchers);
-        context->watchers = NULL;
+        zend_array_destroy(watchers);
     }
 
     zend_object_std_dtor(&context->std);
@@ -590,27 +618,39 @@ static zend_always_inline swow_iopoll_watcher_t *swow_iopoll_context_find(
     return swow_iopoll_watcher_from_zv(zv);
 }
 
+static void swow_iopoll_context_changed(swow_iopoll_context_t *context);
+
 static void swow_iopoll_context_retire(swow_iopoll_context_t *context, swow_iopoll_watcher_t *watcher)
 {
-    if (watcher->fd != CAT_OS_INVALID_FD) {
-        zend_hash_index_del(context->watchers, (zend_ulong) watcher->fd);
-        watcher->fd = CAT_OS_INVALID_FD;
-    }
+    php_socket_t fd = watcher->fd;
+    watcher->fd = CAT_OS_INVALID_FD;
     watcher->active = false;
+    watcher->context = NULL;
     watcher->watched_mask = 0;
     watcher->disarmed = false;
+    if (fd != CAT_OS_INVALID_FD && context->watchers != NULL) {
+        zval *cur = zend_hash_index_find(context->watchers, (zend_ulong) fd);
+        if (cur != NULL && Z_TYPE_P(cur) == IS_OBJECT && Z_OBJ_P(cur) == &watcher->std) {
+            zend_hash_index_del(context->watchers, (zend_ulong) fd);
+        }
+    }
 }
 
-/* a watcher whose stream is gone can not be polled any more */
-static zend_always_inline bool swow_iopoll_watcher_is_live(const swow_iopoll_watcher_t *watcher)
+static void swow_iopoll_watcher_sync_live(swow_iopoll_watcher_t *watcher)
 {
-    const swow_iopoll_stream_handle_t *handle;
-
-    if (Z_TYPE(watcher->handle) != IS_OBJECT) {
-        return false;
+    if (!watcher->active || swow_iopoll_watcher_is_live(watcher)) {
+        return;
     }
-    handle = swow_iopoll_stream_handle_from_zv(&watcher->handle);
-    return swow_iopoll_stream_is_live(&handle->stream) && handle->fd == watcher->fd;
+    watcher->closed = true;
+    if (watcher->context != NULL) {
+        swow_iopoll_context_t *context = watcher->context;
+        GC_ADDREF(&context->std);
+        swow_iopoll_context_retire(context, watcher);
+        swow_iopoll_context_changed(context);
+        OBJ_RELEASE(&context->std);
+    } else {
+        watcher->active = false;
+    }
 }
 
 /* retire every watcher whose stream was closed, after walking the table */
@@ -639,16 +679,26 @@ static void swow_iopoll_context_retire_closed(swow_iopoll_context_t *context)
         }
     } ZEND_HASH_FOREACH_END();
 
-    {
+    volatile bool bailout = false;
+    zend_try {
         zend_ulong i;
         for (i = 0; i < stale_count; i++) {
             zval *stale_zv = zend_hash_index_find(context->watchers, stale_fds[i]);
             if (stale_zv != NULL && Z_TYPE_P(stale_zv) == IS_OBJECT) {
-                swow_iopoll_context_retire(context, swow_iopoll_watcher_from_zv(stale_zv));
+                swow_iopoll_watcher_t *stale_watcher = swow_iopoll_watcher_from_zv(stale_zv);
+                if (!swow_iopoll_watcher_is_live(stale_watcher)) {
+                    stale_watcher->closed = true;
+                    swow_iopoll_context_retire(context, stale_watcher);
+                }
             }
         }
-    }
+    } zend_catch {
+        bailout = true;
+    } zend_end_try();
     efree(stale_fds);
+    if (UNEXPECTED(bailout)) {
+        zend_bailout();
+    }
 }
 
 /* release the context and let the next waiter in */
@@ -779,7 +829,20 @@ static PHP_METHOD(Io_Poll_Context, add)
                 swow_iopoll_throw(swow_iopoll_handle_already_watched_ce, "Handle already added");
                 RETURN_THROWS();
             }
+            existing->closed = true;
             swow_iopoll_context_retire(context, existing);
+            if (UNEXPECTED(EG(exception) != NULL)) {
+                RETURN_THROWS();
+            }
+            stream_handle->fd = swow_iopoll_stream_handle_resolve_fd(stream_handle);
+            if (UNEXPECTED(stream_handle->fd == CAT_OS_INVALID_FD)) {
+                swow_iopoll_throw(swow_iopoll_invalid_handle_ce, "Invalid handle for polling");
+                RETURN_THROWS();
+            }
+            if (UNEXPECTED(swow_iopoll_context_find(context, stream_handle->fd) != NULL)) {
+                swow_iopoll_throw(swow_iopoll_handle_already_watched_ce, "Handle already added");
+                RETURN_THROWS();
+            }
         }
     }
 
@@ -913,6 +976,13 @@ static PHP_METHOD(Io_Poll_Context, wait)
 
                 wait_ms = elapsed >= budget ? 0 : (cat_timeout_t) (budget - elapsed);
             }
+            if (zend_hash_num_elements(context->watchers) > 0) {
+                swow_iopoll_context_retire_closed(context);
+                if (UNEXPECTED(EG(exception) != NULL)) {
+                    swow_iopoll_context_release(context);
+                    RETURN_THROWS();
+                }
+            }
             context->changed = false;
 
         /* collect the descriptors to poll */
@@ -942,9 +1012,6 @@ static PHP_METHOD(Io_Poll_Context, wait)
                 watchers[nfds] = watcher;
                 nfds++;
             } ZEND_HASH_FOREACH_END();
-            /* retire the stale ones after the traversal, which must not modify
-             * the table it walks */
-            swow_iopoll_context_retire_closed(context);
         }
 
         if (nfds > 0) {
@@ -1099,7 +1166,8 @@ static PHP_METHOD(Io_Poll_Watcher, getHandle)
 
     watcher = swow_iopoll_watcher_from_zv(ZEND_THIS);
     if (UNEXPECTED(Z_TYPE(watcher->handle) != IS_OBJECT)) {
-        RETURN_NULL();
+        zend_throw_error(NULL, "Object of class %s has not been initialized", ZSTR_VAL(Z_OBJCE_P(ZEND_THIS)->name));
+        RETURN_THROWS();
     }
     RETURN_ZVAL(&watcher->handle, 1, 0);
 }
@@ -1163,6 +1231,7 @@ static PHP_METHOD(Io_Poll_Watcher, isActive)
     ZEND_PARSE_PARAMETERS_NONE();
 
     watcher = swow_iopoll_watcher_from_zv(ZEND_THIS);
+    swow_iopoll_watcher_sync_live(watcher);
     RETURN_BOOL(watcher->active);
 }
 
@@ -1191,7 +1260,8 @@ static PHP_METHOD(Io_Poll_Watcher, modify)
         swow_iopoll_throw(swow_iopoll_failed_watcher_modify_ce, "The backend does not support edge triggering");
         RETURN_THROWS();
     }
-    if (UNEXPECTED(!watcher->active)) {
+    swow_iopoll_watcher_sync_live(watcher);
+    if (UNEXPECTED(!watcher->active || watcher->context == NULL)) {
         swow_iopoll_throw(swow_iopoll_inactive_watcher_ce, "Cannot modify inactive watcher");
         RETURN_THROWS();
     }
@@ -1207,8 +1277,10 @@ static PHP_METHOD(Io_Poll_Watcher, modify)
     swow_iopoll_context_changed(watcher->context);
 
     if (data != NULL) {
-        zval_ptr_dtor(&watcher->data);
+        zval old_data;
+        ZVAL_COPY_VALUE(&old_data, &watcher->data);
         ZVAL_COPY(&watcher->data, data);
+        zval_ptr_dtor(&old_data);
     }
 }
 
@@ -1234,7 +1306,8 @@ static PHP_METHOD(Io_Poll_Watcher, modifyEvents)
         swow_iopoll_throw(swow_iopoll_failed_watcher_modify_ce, "The backend does not support edge triggering");
         RETURN_THROWS();
     }
-    if (UNEXPECTED(!watcher->active)) {
+    swow_iopoll_watcher_sync_live(watcher);
+    if (UNEXPECTED(!watcher->active || watcher->context == NULL)) {
         swow_iopoll_throw(swow_iopoll_inactive_watcher_ce, "Cannot modify inactive watcher");
         RETURN_THROWS();
     }
@@ -1260,13 +1333,18 @@ static PHP_METHOD(Io_Poll_Watcher, modifyData)
     ZEND_PARSE_PARAMETERS_END();
 
     watcher = swow_iopoll_watcher_from_zv(ZEND_THIS);
+    swow_iopoll_watcher_sync_live(watcher);
     if (UNEXPECTED(!watcher->active)) {
         swow_iopoll_throw(swow_iopoll_inactive_watcher_ce, "Cannot modify inactive watcher");
         RETURN_THROWS();
     }
 
-    zval_ptr_dtor(&watcher->data);
-    ZVAL_COPY(&watcher->data, data);
+    {
+        zval old_data;
+        ZVAL_COPY_VALUE(&old_data, &watcher->data);
+        ZVAL_COPY(&watcher->data, data);
+        zval_ptr_dtor(&old_data);
+    }
 }
 
 static PHP_METHOD(Io_Poll_Watcher, remove)
@@ -1277,18 +1355,20 @@ static PHP_METHOD(Io_Poll_Watcher, remove)
     ZEND_PARSE_PARAMETERS_NONE();
 
     watcher = swow_iopoll_watcher_from_zv(ZEND_THIS);
-    if (UNEXPECTED(!watcher->active)) {
+    swow_iopoll_watcher_sync_live(watcher);
+    if (UNEXPECTED(!watcher->active || watcher->context == NULL)) {
+        if (watcher->closed) {
+            return;
+        }
         swow_iopoll_throw(swow_iopoll_inactive_watcher_ce, "Cannot remove inactive watcher");
         RETURN_THROWS();
     }
     context = watcher->context;
-    if (UNEXPECTED(context == NULL)) {
-        watcher->active = false;
-        return;
-    }
 
+    GC_ADDREF(&context->std);
     swow_iopoll_context_retire(context, watcher);
     swow_iopoll_context_changed(context);
+    OBJ_RELEASE(&context->std);
 }
 
 /* StreamPollHandle */
@@ -1306,7 +1386,8 @@ static zend_always_inline php_socket_t swow_iopoll_stream_handle_resolve_fd(swow
     if (UNEXPECTED(!swow_iopoll_stream_is_live(&handle->stream))) {
         return CAT_OS_INVALID_FD;
     }
-    stream_ptr = (php_stream *) zend_fetch_resource_ex(&handle->stream, NULL, php_file_le_stream());
+    stream_ptr = (php_stream *) zend_fetch_resource2_ex(
+        &handle->stream, NULL, php_file_le_stream(), php_file_le_pstream());
     if (UNEXPECTED(stream_ptr == NULL)) {
         return CAT_OS_INVALID_FD;
     }
@@ -1339,7 +1420,8 @@ static PHP_METHOD(StreamPollHandle, __construct)
         Z_PARAM_RESOURCE(stream)
     ZEND_PARSE_PARAMETERS_END();
 
-    stream_ptr = (php_stream *) zend_fetch_resource_ex(stream, NULL, php_file_le_stream());
+    stream_ptr = (php_stream *) zend_fetch_resource2_ex(
+        stream, NULL, php_file_le_stream(), php_file_le_pstream());
     if (UNEXPECTED(stream_ptr == NULL)) {
         /* a closed resource fails the fetch without raising by itself */
         zend_argument_type_error(1, "must be an open stream resource");
@@ -1363,6 +1445,10 @@ static PHP_METHOD(StreamPollHandle, getStream)
     ZEND_PARSE_PARAMETERS_NONE();
 
     handle = swow_iopoll_stream_handle_from_zv(ZEND_THIS);
+    if (UNEXPECTED(Z_ISUNDEF(handle->stream))) {
+        zend_throw_error(NULL, "StreamPollHandle object is not initialized");
+        RETURN_THROWS();
+    }
     RETURN_ZVAL(&handle->stream, 1, 0);
 }
 
@@ -1466,13 +1552,10 @@ ZEND_END_ARG_INFO()
 
 /* registration */
 
-static zend_class_entry *swow_iopoll_duration_ce;
+static zend_class_entry *swow_iopoll_duration_ce = NULL;
 
 static bool swow_iopoll_is_duration(zend_class_entry *ce)
 {
-    if (swow_iopoll_duration_ce == NULL) {
-        swow_iopoll_duration_ce = zend_hash_str_find_ptr(CG(class_table), ZEND_STRL("time\\duration"));
-    }
     return swow_iopoll_duration_ce != NULL && instanceof_function(ce, swow_iopoll_duration_ce);
 }
 
@@ -1670,14 +1753,22 @@ zend_result swow_iopoll_module_init(INIT_FUNC_ARGS)
         offsetof(swow_iopoll_stream_handle_t, std),
         swow_iopoll_stream_handle_create_object, swow_iopoll_stream_handle_free_object);
     zend_class_implements(swow_iopoll_stream_handle_ce, 1, swow_iopoll_handle_ce);
-    swow_iopoll_stream_handle_ce->ce_flags |= ZEND_ACC_FINAL;
+    swow_iopoll_stream_handle_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE
+#ifdef ZEND_ACC_NO_DYNAMIC_PROPERTIES
+        | ZEND_ACC_NO_DYNAMIC_PROPERTIES
+#endif
+    ;
 
     swow_iopoll_watcher_ce = swow_iopoll_register_class(
         "Io\\Poll\\Watcher", NULL, swow_iopoll_watcher_methods,
         &swow_iopoll_watcher_handlers,
         offsetof(swow_iopoll_watcher_t, std),
         swow_iopoll_watcher_create_object, swow_iopoll_watcher_free_object);
-    swow_iopoll_watcher_ce->ce_flags |= ZEND_ACC_FINAL;
+    swow_iopoll_watcher_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE
+#ifdef ZEND_ACC_NO_DYNAMIC_PROPERTIES
+        | ZEND_ACC_NO_DYNAMIC_PROPERTIES
+#endif
+    ;
     /* the data zval may refer back to the context, so the collector has to see
      * both this object and the context as collectable */
     swow_iopoll_watcher_handlers.get_gc = swow_iopoll_watcher_get_gc;
@@ -1687,9 +1778,18 @@ zend_result swow_iopoll_module_init(INIT_FUNC_ARGS)
         &swow_iopoll_context_handlers,
         offsetof(swow_iopoll_context_t, std),
         swow_iopoll_context_create_object, swow_iopoll_context_free_object);
-    swow_iopoll_context_ce->ce_flags |= ZEND_ACC_FINAL;
+    swow_iopoll_context_ce->ce_flags |= ZEND_ACC_FINAL | ZEND_ACC_NOT_SERIALIZABLE
+#ifdef ZEND_ACC_NO_DYNAMIC_PROPERTIES
+        | ZEND_ACC_NO_DYNAMIC_PROPERTIES
+#endif
+    ;
     swow_iopoll_context_handlers.get_gc = swow_iopoll_context_get_gc;
+
+    /* Resolve Time\Duration once during MINIT to avoid unsynchronized lazy writes under ZTS */
+    swow_iopoll_duration_ce = zend_hash_str_find_ptr(CG(class_table), ZEND_STRL("time\\duration"));
 
     return SUCCESS;
 }
+
+#endif /* PHP_VERSION_ID < 80100 */
 
