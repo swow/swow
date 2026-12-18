@@ -193,12 +193,18 @@ static swow_spsc_queue_t *swow_spsc_queue_create(const char *name, size_t capaci
     size_t mapping_size;
 
     if (unlikely(capacity == 0 || capacity > UINT32_MAX / 2 ||
-                 slot_size == 0 || slot_size > UINT32_MAX - sizeof(swow_spsc_slot_header_t))) {
+                 slot_size == 0 || slot_size > UINT32_MAX - 7 - sizeof(swow_spsc_slot_header_t))) {
         cat_update_last_error(CAT_EINVAL, "Invalid SPSC queue capacity or slot size");
         return NULL;
     }
 
     slot_stride = swow_spsc_align_up(sizeof(swow_spsc_slot_header_t) + slot_size, 8);
+    /* the stride is stored as a 32-bit value, so a size that rounds up past
+     * that width would wrap to zero and make every slot share one address */
+    if (unlikely(slot_stride == 0 || slot_stride > UINT32_MAX)) {
+        cat_update_last_error(CAT_EINVAL, "Invalid SPSC queue slot size");
+        return NULL;
+    }
     data_offset = swow_spsc_align_up(sizeof(swow_spsc_shared_t), SWOW_SPSC_CACHE_LINE);
 
     if (unlikely(capacity > (SIZE_MAX - data_offset) / slot_stride)) {
@@ -825,6 +831,7 @@ typedef struct swow_spsc_queue_shared_s {
 
 typedef struct swow_spsc_queue_object_s {
     swow_spsc_queue_shared_t *queue;
+    uint32_t pending;
     zend_object std;
 } swow_spsc_queue_object_t;
 
@@ -851,6 +858,7 @@ static zend_object *swow_spsc_queue_create_object(zend_class_entry *ce)
         swow_object_alloc(swow_spsc_queue_object_t, ce, swow_spsc_queue_handlers);
 
     spsc_queue->queue = NULL;
+    spsc_queue->pending = 0;
 
     return &spsc_queue->std;
 }
@@ -862,6 +870,7 @@ static void swow_spsc_queue_free_object(zend_object *object)
     if (spsc_queue->queue != NULL) {
         swow_shared_object_release(&spsc_queue->queue->object);
         spsc_queue->queue = NULL;
+        spsc_queue->pending = 0;
     }
 
     zend_object_std_dtor(&spsc_queue->std);
@@ -938,6 +947,9 @@ static cat_bool_t swow_spsc_queue_unserialize_value(
         }
         ZVAL_UNDEF(return_value);
         return cat_false;
+    }
+    if (UNEXPECTED(Z_ISREF_P(return_value))) {
+        zend_unwrap_reference(return_value);
     }
 
     return cat_true;
@@ -1156,28 +1168,42 @@ static PHP_METHOD(Swow_SpscQueue, push)
         RETURN_THROWS();
     }
 
-    if (unlikely(!swow_spsc_queue_serialize_value(value, &buffer))) {
-        if (EG(exception) == NULL) {
-            zend_throw_exception(swow_spsc_queue_exception_ce,
-                                 "Failed to serialize the message", 0);
+    {
+        swow_spsc_queue_shared_t *shared = spsc_queue->queue;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&shared->object);
+        spsc_queue->pending++;
+
+        if (unlikely(!swow_spsc_queue_serialize_value(value, &buffer))) {
+            spsc_queue->pending--;
+            swow_shared_object_release(&shared->object);
+            if (EG(exception) == NULL) {
+                zend_throw_exception(swow_spsc_queue_exception_ce,
+                                     "Failed to serialize the message", 0);
+            }
+            RETURN_THROWS();
         }
-        RETURN_THROWS();
-    }
 
-    if (unlikely(ZSTR_LEN(buffer.s) > swow_spsc_queue_get_slot_size(spsc_queue->queue->queue))) {
+        if (unlikely(ZSTR_LEN(buffer.s) > swow_spsc_queue_get_slot_size(shared->queue))) {
+            spsc_queue->pending--;
+            swow_shared_object_release(&shared->object);
+            smart_str_free(&buffer);
+            zend_value_error("The serialized message is larger than maxMessageSize");
+            RETURN_THROWS();
+        }
+
+        ok = swow_spsc_queue_push(shared->queue, ZSTR_VAL(buffer.s), ZSTR_LEN(buffer.s), timeout);
+        spsc_queue->pending--;
+        swow_shared_object_release(&shared->object);
         smart_str_free(&buffer);
-        zend_value_error("The serialized message is larger than maxMessageSize");
-        RETURN_THROWS();
+
+        if (unlikely(!ok)) {
+            swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
+            RETURN_THROWS();
+        }
     }
 
-    if (unlikely(!swow_spsc_queue_push(
-                     spsc_queue->queue->queue, ZSTR_VAL(buffer.s), ZSTR_LEN(buffer.s), timeout))) {
-        smart_str_free(&buffer);
-        swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
-        RETURN_THROWS();
-    }
-
-    smart_str_free(&buffer);
     RETURN_THIS();
 }
 
@@ -1199,9 +1225,20 @@ static PHP_METHOD(Swow_SpscQueue, pop)
         RETURN_THROWS();
     }
 
-    if (unlikely(!swow_spsc_queue_pop(spsc_queue->queue->queue, &data, &size, timeout))) {
-        swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
-        RETURN_THROWS();
+    {
+        swow_spsc_queue_shared_t *shared = spsc_queue->queue;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&shared->object);
+        spsc_queue->pending++;
+        ok = swow_spsc_queue_pop(shared->queue, &data, &size, timeout);
+        spsc_queue->pending--;
+        swow_shared_object_release(&shared->object);
+
+        if (unlikely(!ok)) {
+            swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
+            RETURN_THROWS();
+        }
     }
 
     if (unlikely(data == NULL || size == 0 ||
@@ -1249,28 +1286,43 @@ static PHP_METHOD(Swow_SpscQueue, pushMany)
 
     buffers = (smart_str *) ecalloc(count, sizeof(*buffers));
     items = (swow_spsc_item_t *) ecalloc(count, sizeof(*items));
+    {
+        swow_spsc_queue_shared_t *shared = spsc_queue->queue;
+        cat_bool_t ok;
 
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(values), value) {
-        if (unlikely(!swow_spsc_queue_serialize_value(value, &buffers[i]))) {
-            if (EG(exception) == NULL) {
-                zend_throw_exception(swow_spsc_queue_exception_ce,
-                                     "Failed to serialize the message", 0);
+        swow_shared_object_addref(&shared->object);
+        spsc_queue->pending++;
+
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(values), value) {
+            if (unlikely(!swow_spsc_queue_serialize_value(value, &buffers[i]))) {
+                spsc_queue->pending--;
+                swow_shared_object_release(&shared->object);
+                if (EG(exception) == NULL) {
+                    zend_throw_exception(swow_spsc_queue_exception_ce,
+                                         "Failed to serialize the message", 0);
+                }
+                goto _serialize_error;
             }
-            goto _serialize_error;
-        }
-        if (unlikely(ZSTR_LEN(buffers[i].s) >
-                     swow_spsc_queue_get_slot_size(spsc_queue->queue->queue))) {
-            zend_value_error("The serialized message is larger than maxMessageSize");
-            goto _serialize_error;
-        }
-        items[i].data = ZSTR_VAL(buffers[i].s);
-        items[i].size = ZSTR_LEN(buffers[i].s);
-        i++;
-    } ZEND_HASH_FOREACH_END();
+            if (unlikely(ZSTR_LEN(buffers[i].s) >
+                         swow_spsc_queue_get_slot_size(shared->queue))) {
+                spsc_queue->pending--;
+                swow_shared_object_release(&shared->object);
+                zend_value_error("The serialized message is larger than maxMessageSize");
+                goto _serialize_error;
+            }
+            items[i].data = ZSTR_VAL(buffers[i].s);
+            items[i].size = ZSTR_LEN(buffers[i].s);
+            i++;
+        } ZEND_HASH_FOREACH_END();
 
-    if (unlikely(!swow_spsc_queue_pushv(spsc_queue->queue->queue, items, count, timeout))) {
-        swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
-        goto _serialize_error;
+        ok = swow_spsc_queue_pushv(shared->queue, items, count, timeout);
+        spsc_queue->pending--;
+        swow_shared_object_release(&shared->object);
+
+        if (unlikely(!ok)) {
+            swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
+            goto _serialize_error;
+        }
     }
 
     for (i = 0; i < count; i++) {
@@ -1319,11 +1371,21 @@ static PHP_METHOD(Swow_SpscQueue, popMany)
     capacity = swow_spsc_queue_get_capacity(spsc_queue->queue->queue);
     limit = (size_t) max < capacity ? (size_t) max : capacity;
     messages = (swow_spsc_message_t *) ecalloc(limit, sizeof(*messages));
-    if (unlikely(!swow_spsc_queue_popv(
-                     spsc_queue->queue->queue, messages, limit, &count, timeout))) {
-        efree(messages);
-        swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
-        RETURN_THROWS();
+    {
+        swow_spsc_queue_shared_t *shared = spsc_queue->queue;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&shared->object);
+        spsc_queue->pending++;
+        ok = swow_spsc_queue_popv(shared->queue, messages, limit, &count, timeout);
+        spsc_queue->pending--;
+        swow_shared_object_release(&shared->object);
+
+        if (unlikely(!ok)) {
+            efree(messages);
+            swow_throw_exception_with_last(swow_spsc_queue_exception_ce);
+            RETURN_THROWS();
+        }
     }
 
     array_init(return_value);
@@ -1530,6 +1592,12 @@ static PHP_METHOD(Swow_SpscQueue, __unserialize)
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_ARRAY(data)
     ZEND_PARSE_PARAMETERS_END();
+
+    if (unlikely(spsc_queue->pending > 0)) {
+        zend_throw_exception(swow_spsc_queue_exception_ce,
+                             "Cannot unserialize SpscQueue while an operation is in progress", 0);
+        RETURN_THROWS();
+    }
 
     z_name = zend_hash_str_find(Z_ARRVAL_P(data), ZEND_STRL("name"));
     if (z_name != NULL) {
