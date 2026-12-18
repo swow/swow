@@ -104,7 +104,7 @@ static PHP_FUNCTION(swow_gethostbyname2)
 #ifdef SWOW_DNS_HAVE_GETHOSTBYNAMEL
 
 #ifdef HAVE_GETHOSTBYNAME_R
-// from main/network.c @ adcd9b03893f1cae2acbe87e01e8361fc7f7ec1c, with the system allocator for workers
+// from main/network.c @ b52f7dc5dac42547bd03b2e87c2e1f08b18870c2, with the system allocator for workers
 #ifdef HAVE_FUNC_GETHOSTBYNAME_R_6
 static struct hostent *swow_gethostname_re(const char *host, struct hostent *hostbuf, char **tmphstbuf, size_t *hstbuflen)
 {
