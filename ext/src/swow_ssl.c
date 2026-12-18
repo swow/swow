@@ -65,6 +65,10 @@ cat_bool_t swow_load_stream_cafile(cat_ssl_context_t *context, struct cat_socket
     long certs_added = 0;
     X509_STORE *cert_store = SSL_CTX_get_cert_store(context->ctx);
 
+    if (options->ca_file == NULL || options->ca_file[0] == '\0') {
+        return cat_false;
+    }
+
     // printf("load file %s\n", cafile);
     cat_bool_t hooking_plain_wrapper = SWOW_STREAM_G(hooking_plain_wrapper);
     cat_bool_t hooking_stdio_ops = SWOW_STREAM_G(hooking_stdio_ops);
@@ -120,8 +124,12 @@ cat_bool_t swow_load_stream_cafile(cat_ssl_context_t *context, struct cat_socket
         cert = PEM_read_bio_X509(buffer, NULL, 0, NULL);
         BIO_free(buffer);
         buffer_active = 0;
-        if (cert && X509_STORE_add_cert(cert_store, cert)) {
-            ++certs_added;
+        if (cert != NULL) {
+            if (X509_STORE_add_cert(cert_store, cert)) {
+                ++certs_added;
+            } else {
+                ERR_clear_error();
+            }
             X509_free(cert);
         }
         goto cert_start;
@@ -476,7 +484,34 @@ static zend_always_inline cat_bool_t load_sni_server_cert_and_key_from_file(
     return cat_true;
 }
 
+static bool swow_ssl_resolve_sni_path(zend_string *path, const char *option_name, char *resolved_path, bool php_warning)
+{
+    if (php_warning) {
+        if (!swow_ssl_resolve_stream_path(path, option_name, resolved_path)) {
+            cat_update_last_error(CAT_EINVAL, "Invalid path for %s in SNI_server_certs", option_name);
+            return false;
+        }
+        return true;
+    }
+    if (ZSTR_LEN(path) == 0) {
+        resolved_path[0] = '\0';
+        return true;
+    }
+    if (swow_check_null_path(ZSTR_VAL(path), ZSTR_LEN(path))) {
+        zend_value_error("Path for %s in SNI_server_certs must not contain any null bytes", option_name);
+        return false;
+    }
+    if (expand_filepath(ZSTR_VAL(path), resolved_path) == NULL || php_check_open_basedir(resolved_path) != 0) {
+        if (!EG(exception)) {
+            swow_throw_exception(swow_socket_exception_ce, CAT_EINVAL, "Invalid path for %s in SNI_server_certs", option_name);
+        }
+        return false;
+    }
+    return true;
+}
+
 cat_bool_t swow_ssl_enable_server_sni(const zval *zconfig, swow_ssl_server_sni_data_t *contexts, bool php_warning) {
+    ZVAL_DEREF(zconfig);
     if (Z_TYPE_P(zconfig) != IS_ARRAY) {
         // not supported
         if (php_warning) {
@@ -509,16 +544,24 @@ cat_bool_t swow_ssl_enable_server_sni(const zval *zconfig, swow_ssl_server_sni_d
         }
         zend_hash_next_index_insert_ptr(&contexts->contexts, ctx);
 
+        ZVAL_DEREF(config);
         if (Z_TYPE_P(config) == IS_ARRAY) {
             // if it is an array, it is a config like { "local_cert" => "path/to/cert.pem", "local_pk" => "path/to/key.pem" }
             // we need to load the cert and key from the array
             zval *zcert, *zpkey;
+            const char *cert_opt_name, *key_opt_name;
+            char resolved_cert[MAXPATHLEN];
+            char resolved_key[MAXPATHLEN];
             if (php_warning) {
                 // for PHP stream, uses "local_cert" and "local_pk"
+                cert_opt_name = "local_cert";
+                key_opt_name = "local_pk";
                 zcert = zend_hash_str_find(Z_ARRVAL_P(config), CAT_STRL("local_cert"));
                 zpkey = zend_hash_str_find(Z_ARRVAL_P(config), CAT_STRL("local_pk"));
             } else {
                 // for Swow, uses "certificate" and "certificate_key"
+                cert_opt_name = "certificate";
+                key_opt_name = "certificate_key";
                 zcert = zend_hash_str_find(Z_ARRVAL_P(config), CAT_STRL("certificate"));
                 zpkey = zend_hash_str_find(Z_ARRVAL_P(config), CAT_STRL("certificate_key"));
             }
@@ -540,12 +583,39 @@ cat_bool_t swow_ssl_enable_server_sni(const zval *zconfig, swow_ssl_server_sni_d
                 goto _failed;
             }
 
-            if (!load_sni_server_cert_and_key_from_file(ctx->ctx, Z_STRVAL_P(zcert), Z_STRVAL_P(zpkey), php_warning)) {
+            ZVAL_DEREF(zcert);
+            ZVAL_DEREF(zpkey);
+            if (Z_TYPE_P(zcert) != IS_STRING) {
+                if (php_warning) {
+                    cat_update_last_error(CAT_EINVAL, "local_cert must be a string");
+                } else {
+                    swow_throw_exception(swow_socket_exception_ce, CAT_EINVAL, "certificate must be a string in SNI_server_certs");
+                }
+                goto _failed;
+            }
+            if (Z_TYPE_P(zpkey) != IS_STRING) {
+                if (php_warning) {
+                    cat_update_last_error(CAT_EINVAL, "local_pk must be a string");
+                } else {
+                    swow_throw_exception(swow_socket_exception_ce, CAT_EINVAL, "certificate_key must be a string in SNI_server_certs");
+                }
+                goto _failed;
+            }
+
+            if (!swow_ssl_resolve_sni_path(Z_STR_P(zcert), cert_opt_name, resolved_cert, php_warning) ||
+                !swow_ssl_resolve_sni_path(Z_STR_P(zpkey), key_opt_name, resolved_key, php_warning)) {
+                goto _failed;
+            }
+            if (!load_sni_server_cert_and_key_from_file(ctx->ctx, resolved_cert, resolved_key, php_warning)) {
                 goto _failed;
             }
 
         } else if (Z_TYPE_P(config) == IS_STRING) {
-            if (!load_sni_server_cert_and_key_from_file(ctx->ctx, Z_STRVAL_P(config), Z_STRVAL_P(config), php_warning)) {
+            char resolved_path[MAXPATHLEN];
+            if (!swow_ssl_resolve_sni_path(Z_STR_P(config), "SNI_server_certs", resolved_path, php_warning)) {
+                goto _failed;
+            }
+            if (!load_sni_server_cert_and_key_from_file(ctx->ctx, resolved_path, resolved_path, php_warning)) {
                 goto _failed;
             }
         } else {
