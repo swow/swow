@@ -20,7 +20,7 @@
 #define PHP_PDO_PGSQL_INT_H
 
 // from ext/pdo_pgsql/php_pdo_pgsql_int.h
-// php/php-src@50b3a0d011127b69e8432c37f98c87725981962f
+// php/php-src@399066a1f7a9944ba1f27ba8e0f7a420f2f2b5d9
 
 #include <libpq-fe.h>
 #include <libpq/libpq-fs.h>
@@ -44,7 +44,8 @@ typedef struct pdo_pgsql_stmt pdo_pgsql_stmt;
 typedef struct {
     PGconn        *server;
     unsigned     attached:1;
-    unsigned     _reserved:31;
+    unsigned     in_stmt_dtor:1;
+    unsigned     _reserved:30;
     pdo_pgsql_error_info    einfo;
     Oid         pgoid;
     unsigned int    stmt_counter;
@@ -59,8 +60,14 @@ typedef struct {
 #endif // PHP_VERSION_ID >= 80600
     swow_fcall_info_cache *notice_callback;
     bool        default_fetching_laziness;
+// diff since php/php-src@f4a17fdefd18ab40807a82c4526c52fdcb4a875a
+#if PHP_VERSION_ID >= 80600
     zend_long   default_chunk_size;
+#endif // PHP_VERSION_ID >= 80600
     pdo_pgsql_stmt  *running_stmt;
+#if PHP_VERSION_ID < 80600
+    zend_long   default_chunk_size;
+#endif // PHP_VERSION_ID < 80600
 } pdo_pgsql_db_handle;
 
 typedef struct {
@@ -148,15 +155,15 @@ extern const php_stream_ops swow_pdo_pgsql_lob_stream_ops;
 void swow_pdo_libpq_version(char *buf, size_t len);
 void swow_pdo_pgsql_close_lob_streams(pdo_dbh_t *dbh);
 
-void swow_pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlLOBCreate_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlLOBOpen_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlLOBUnlink_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS);
-void swow_pgsqlGetPid_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlLOBCreate_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlLOBOpen_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlLOBUnlink_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS);
+void ZEND_FASTCALL swow_pgsqlGetPid_internal(INTERNAL_FUNCTION_PARAMETERS);
 
 // end of ext/pdo_pgsql/php_pdo_pgsql_int.h
 

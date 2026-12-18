@@ -19,6 +19,8 @@
 #include "cat_pq.h"
 #ifdef CAT_PQ
 
+#include "cat_poll.h"
+
 #if !defined(__cplusplus) && !defined(_MSC_VER)
 #pragma GCC diagnostic push
 # ifdef HAVE_WTYPEDEF_REDEFINITION
@@ -26,7 +28,7 @@
 # endif
 #endif
 
-// from ext/pdo_pgsql/pgsql_driver.c @ eb25d512886a2cde1628b36b6c34b61d26aa8038
+// from ext/pdo_pgsql/pgsql_driver.c @ 460281a6620664cbc459abf35cf14f9c16d9c0f0
 
 #include "php.h"
 #include "php_ini.h"
@@ -164,14 +166,26 @@ static void _pdo_pgsql_notice(pdo_dbh_t *dbh, const char *message) /* {{{ */
 }
 /* }}} */
 #else
+static bool swow_pdo_pgsql_gc_active(void)
+{
+    zend_gc_status status;
+
+    zend_gc_get_status(&status);
+    return status.active;
+}
+
 static void _pdo_pgsql_notice(void *context, const char *message) /* {{{ */
 {
-    pdo_dbh_t * dbh = (pdo_dbh_t *)context;
-    swow_fcall_info_cache *fc = ((pdo_pgsql_db_handle *)dbh->driver_data)->notice_callback;
-    if (fc) {
+    pdo_dbh_t *dbh = (pdo_dbh_t *) context;
+    pdo_pgsql_db_handle *H = (pdo_pgsql_db_handle *) dbh->driver_data;
+    swow_fcall_info_cache *fc = H != NULL ? H->notice_callback : NULL;
+    if (fc != NULL && !dbh->is_closed && !(H->in_stmt_dtor && swow_pdo_pgsql_gc_active())) {
         zval zarg;
+        swow_fcall_info_cache fcc_copy;
         ZVAL_STRING(&zarg, message);
-        swow_call_known_fcc(fc, NULL, 1, &zarg, NULL);
+        swow_fcc_dup(&fcc_copy, fc);
+        swow_call_known_fcc(&fcc_copy, NULL, 1, &zarg, NULL);
+        swow_fcc_dtor(&fcc_copy);
         zval_ptr_dtor_str(&zarg);
     }
 }
@@ -889,7 +903,7 @@ static bool _pdo_pgsql_send_copy_data(pdo_pgsql_db_handle *H, zval *line) {
     return true;
 }
 
-void swow_pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlCopyFromArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1012,7 +1026,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlCopyFromArray)
 }
 /* }}} */
 
-void swow_pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlCopyFromFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1114,7 +1128,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlCopyFromFile)
 }
 /* }}} */
 
-void swow_pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlCopyToFile_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1214,7 +1228,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlCopyToFile)
 }
 /* }}} */
 
-void swow_pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlCopyToArray_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1294,7 +1308,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlCopyToArray)
 }
 /* }}} */
 
-void swow_pgsqlLOBCreate_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlLOBCreate_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1327,7 +1341,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlLOBCreate)
 }
 /* }}} */
 
-void swow_pgsqlLOBOpen_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlLOBOpen_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1383,7 +1397,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlLOBOpen)
 }
 /* }}} */
 
-void swow_pgsqlLOBUnlink_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlLOBUnlink_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1423,7 +1437,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlLOBUnlink)
 }
 /* }}} */
 
-void swow_pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1468,7 +1482,7 @@ void swow_pgsqlGetNotify_internal(INTERNAL_FUNCTION_PARAMETERS)
     pgsql_notify = PQnotifies(H->server);
 
     if (ms_timeout && !pgsql_notify) {
-        php_pollfd_for_ms(PQsocket(H->server), PHP_POLLREADABLE, (int)ms_timeout);
+        (void) cat_poll_one(PQsocket(H->server), POLLIN, NULL, (cat_timeout_t) ms_timeout);
 
         if (!PQconsumeInput(H->server)) {
             pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
@@ -1508,7 +1522,7 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlGetNotify)
 }
 /* }}} */
 
-void swow_pgsqlGetPid_internal(INTERNAL_FUNCTION_PARAMETERS)
+void ZEND_FASTCALL swow_pgsqlGetPid_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     pdo_dbh_t *dbh;
     pdo_pgsql_db_handle *H;
@@ -1531,9 +1545,41 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlGetPid)
 /* }}} */
 
 // diff since php/php-src@a9259c04969eefabf4c66a8843a66d0bee1c56c0
-#if PHP_VERSION_ID > 80400
+#if PHP_VERSION_ID >= 80400
+static void ZEND_FASTCALL swow_pgsqlEscapeIdentifier_internal(INTERNAL_FUNCTION_PARAMETERS)
+{
+    zend_string *from = NULL;
+    char *tmp;
+    pdo_dbh_t *dbh;
+    pdo_pgsql_db_handle *H;
+
+    if (zend_parse_parameters(ZEND_NUM_ARGS(), "S", &from) == FAILURE) {
+        RETURN_THROWS();
+    }
+
+    dbh = Z_PDO_DBH_P(ZEND_THIS);
+    PDO_CONSTRUCT_CHECK;
+    PDO_DBH_CLEAR_ERR();
+
+    H = (pdo_pgsql_db_handle *) dbh->driver_data;
+    if (H->server == NULL) {
+        zend_throw_error(NULL, "PostgreSQL connection has already been closed");
+        RETURN_THROWS();
+    }
+
+    tmp = PQescapeIdentifier(H->server, ZSTR_VAL(from), ZSTR_LEN(from));
+    if (!tmp) {
+        pdo_pgsql_error(dbh, PGRES_FATAL_ERROR, NULL);
+        PDO_HANDLE_DBH_ERR();
+        RETURN_THROWS();
+    }
+
+    RETVAL_STRING(tmp);
+    PQfreemem(tmp);
+}
+
 /* {{{ Sets a callback to receive DB notices (after client_min_messages has been set) */
-PHP_METHOD(PDO_PGSql_Ext, pgsqlSetNoticeCallback)
+static void ZEND_FASTCALL swow_pgsqlSetNoticeCallback_internal(INTERNAL_FUNCTION_PARAMETERS)
 {
     zend_fcall_info fci = empty_fcall_info;
     zend_fcall_info_cache fcc = empty_fcall_info_cache;
@@ -1556,13 +1602,34 @@ PHP_METHOD(PDO_PGSql_Ext, pgsqlSetNoticeCallback)
     return;
 
 cleanup:
-    if (ZEND_FCC_INITIALIZED(fcc)) {
-        zend_fcc_dtor(&fcc);
-    }
+    zend_release_fcall_info_cache(&fcc);
     RETURN_THROWS();
 }
 /* }}} */
-#endif // PHP_VERSION_ID
+
+static void swow_pgsql_hook_ce_method(zend_class_entry *ce, const char *name, size_t name_length, zif_handler handler)
+{
+    zend_function *fn = (zend_function *) zend_hash_str_find_ptr(&ce->function_table, name, name_length);
+    if (fn != NULL && fn->type == ZEND_INTERNAL_FUNCTION) {
+        fn->internal_function.handler = handler;
+    }
+}
+
+static void swow_pgsql_hook_pdo_pgsql_ce(zend_class_entry *pgsql_ce)
+{
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("escapeidentifier"), swow_pgsqlEscapeIdentifier_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("copyfromarray"), swow_pgsqlCopyFromArray_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("copyfromfile"), swow_pgsqlCopyFromFile_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("copytoarray"), swow_pgsqlCopyToArray_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("copytofile"), swow_pgsqlCopyToFile_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("lobcreate"), swow_pgsqlLOBCreate_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("lobopen"), swow_pgsqlLOBOpen_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("lobunlink"), swow_pgsqlLOBUnlink_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("getnotify"), swow_pgsqlGetNotify_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("getpid"), swow_pgsqlGetPid_internal);
+    swow_pgsql_hook_ce_method(pgsql_ce, ZEND_STRL("setnoticecallback"), swow_pgsqlSetNoticeCallback_internal);
+}
+#endif // PHP_VERSION_ID >= 80400
 
 static const zend_function_entry *pdo_pgsql_get_driver_methods(pdo_dbh_t *dbh, int kind)
 {
@@ -1578,6 +1645,8 @@ static void pdo_pgsql_request_shutdown(pdo_dbh_t *dbh)
 {
     PGresult *res;
     pdo_pgsql_db_handle *H = (pdo_pgsql_db_handle *)dbh->driver_data;
+
+    H->in_stmt_dtor = 0;
 
     if(H->server) {
 #if PHP_VERSION_ID >= 80600
@@ -1651,6 +1720,17 @@ static swow_pdo_txn_bool pdo_pgsql_set_attr(pdo_dbh_t *dbh, zend_long attr, zval
     }
 }
 
+#if PHP_VERSION_ID >= 80100
+static void pdo_pgsql_get_gc(pdo_dbh_t *dbh, zend_get_gc_buffer *gc_buffer)
+{
+    pdo_pgsql_db_handle *H = (pdo_pgsql_db_handle *) dbh->driver_data;
+
+    if (!dbh->is_persistent && H != NULL && H->notice_callback != NULL) {
+        swow_get_gc_buffer_add_fcc(gc_buffer, H->notice_callback);
+    }
+}
+#endif
+
 static const struct pdo_dbh_methods pgsql_methods = {
     pgsql_handle_closer,
     pgsql_handle_preparer,
@@ -1669,7 +1749,7 @@ static const struct pdo_dbh_methods pgsql_methods = {
     pgsql_handle_in_transaction
 // diff since php/php-src@e735de6eae4a60fb55fac6fc99b6b63f525c4b4b
 #if PHP_VERSION_ID >= 80100
-    , NULL /* get_gc */
+    , pdo_pgsql_get_gc
 #endif // PHP_VERSION_ID
 // diff since php/php-src@715b9aaa09e1ad76a94f32b17da7927592fdae0a
 #if PHP_VERSION_ID >= 80400
@@ -1949,6 +2029,7 @@ zend_result swow_pgsql_module_init(INIT_FUNC_ARGS)
          * register the class for the swow driver again */
         zend_class_entry *pgsql_ce = zend_hash_str_find_ptr(CG(class_table), ZEND_STRL("pdo\\pgsql"));
         if (pgsql_ce) {
+            swow_pgsql_hook_pdo_pgsql_ce(pgsql_ce);
             php_pdo_register_driver_specific_ce(&swow_pdo_pgsql_driver, pgsql_ce);
         }
 #endif
@@ -1978,7 +2059,7 @@ zend_result swow_pgsql_module_shutdown(INIT_FUNC_ARGS)
 // compatibility
 
 #if PHP_VERSION_ID < 80100
-// from ext/pdo/pdo_dbh.c @ ebee4e76a83507be2f169c139b4271f83b6321ef
+// from ext/pdo/pdo_dbh.c @ 6e6798b6105148784d74ae2096fbd3fe2926d0b4
 bool pdo_get_long_param(zend_long *lval, const zval *value)
 {
     switch (Z_TYPE_P(value)) {
