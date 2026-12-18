@@ -64,10 +64,11 @@ namespace
      * @param array<resource> $except
      * @param int|null $seconds
      * @param int|null $microseconds
+     * @param resource|null $context stream context (PHP 8.6+)
      * @return int|false number of stream resources that are ready for reading, writing, or have an error, or false on error
-     * @throws \ValueError when no valid stream remains in the arrays
+     * @throws \ValueError when no stream arrays are passed or no valid stream remains in the arrays
      */
-    function stream_select_unlimited(?array &$read, ?array &$write, ?array &$except, ?int $seconds, ?int $microseconds = null): int|false { }
+    function stream_select_unlimited(?array &$read, ?array &$write, ?array &$except, ?int $seconds, ?int $microseconds = null, $context = null): int|false { }
 }
 
 namespace
@@ -644,10 +645,8 @@ namespace Swow
         public const EHP_OK = -816000;
         public const EHP_INTERNAL = -816001;
         public const EHP_STRICT = -816002;
-        public const EHP_CR_EXPECTED = -816025;
         public const EHP_LF_EXPECTED = -816003;
         public const EHP_UNEXPECTED_CONTENT_LENGTH = -816004;
-        public const EHP_UNEXPECTED_SPACE = -816030;
         public const EHP_CLOSED_CONNECTION = -816005;
         public const EHP_INVALID_METHOD = -816006;
         public const EHP_INVALID_URL = -816007;
@@ -668,15 +667,17 @@ namespace Swow
         public const EHP_PAUSED_UPGRADE = -816022;
         public const EHP_PAUSED_H2_UPGRADE = -816023;
         public const EHP_USER = -816024;
+        public const EHP_CR_EXPECTED = -816025;
         public const EHP_CB_URL_COMPLETE = -816026;
         public const EHP_CB_STATUS_COMPLETE = -816027;
-        public const EHP_CB_METHOD_COMPLETE = -816032;
-        public const EHP_CB_VERSION_COMPLETE = -816033;
         public const EHP_CB_HEADER_FIELD_COMPLETE = -816028;
         public const EHP_CB_HEADER_VALUE_COMPLETE = -816029;
+        public const EHP_UNEXPECTED_SPACE = -816030;
+        public const EHP_CB_RESET = -816031;
+        public const EHP_CB_METHOD_COMPLETE = -816032;
+        public const EHP_CB_VERSION_COMPLETE = -816033;
         public const EHP_CB_CHUNK_EXTENSION_NAME_COMPLETE = -816034;
         public const EHP_CB_CHUNK_EXTENSION_VALUE_COMPLETE = -816035;
-        public const EHP_CB_RESET = -816031;
         public const EHP_CB_PROTOCOL_COMPLETE = -816038;
         public const EHP_NOMEM = -816065;
         public const EHP_MULTIPART = -816066;
@@ -1172,6 +1173,7 @@ namespace Swow
          * @phan-param T $data
          * @phpstan-param T $data
          * @psalm-param T $data
+         * @throws SelectorException when commit() is already in progress
          */
         public function push(\Swow\Channel $channel, mixed $data): static { }
 
@@ -1181,6 +1183,7 @@ namespace Swow
          * @phan-param \Swow\Channel<T> $channel
          * @phpstan-param \Swow\Channel<T> $channel
          * @psalm-param \Swow\Channel<T> $channel
+         * @throws SelectorException when commit() is already in progress
          */
         public function pop(\Swow\Channel $channel): static { }
 
@@ -1194,7 +1197,7 @@ namespace Swow
          * @note context switching may happen here
          *
          * @param int $timeout timeout in milliseconds
-         * @throws SelectorException on timeout or failure
+         * @throws SelectorException on timeout, failure, or when commit() is already in progress
          * @phan-return \Swow\Channel<T>
          * @phpstan-return \Swow\Channel<T>
          * @psalm-return \Swow\Channel<T>
@@ -1283,7 +1286,7 @@ namespace Swow
          * Do not call this method twice. A second call throws ThreadException.
          *
          * @param int $timeout timeout in milliseconds, -1 waits forever
-         * @throws ThreadException when the thread cannot start or the wait times out.
+         * @throws ThreadException when the thread is already starting or started, cannot start, or the wait times out.
          */
         public function start(int $timeout = -1): self { }
 
@@ -1431,7 +1434,7 @@ namespace Swow
         /**
          * Restore the mutex from a shared object id.
          *
-         * @throws \Swow\SyncException when the data is invalid or the object is gone.
+         * @throws \Swow\SyncException when the data is invalid, the object is gone, or an operation is in progress.
          */
         public function __unserialize(array $data): void { }
 
@@ -1502,7 +1505,7 @@ namespace Swow
         /**
          * Restore the semaphore from a shared object id.
          *
-         * @throws \Swow\SyncException when the data is invalid or the object is gone.
+         * @throws \Swow\SyncException when the data is invalid, the object is gone, or an operation is in progress.
          */
         public function __unserialize(array $data): void { }
     }
@@ -1638,7 +1641,7 @@ namespace Swow
         /**
          * Restore the Thannel from a shared object id.
          *
-         * @throws ThannelException when the data is invalid or the object is gone.
+         * @throws ThannelException when the data is invalid, the object is gone, or an operation is in progress.
          */
         public function __unserialize(array $data): void { }
 
@@ -1704,6 +1707,7 @@ namespace Swow
          *
          * @param mixed $value value to serialize
          * @param int $timeout timeout in milliseconds, -1 waits forever
+         * @throws \ValueError when the serialized message exceeds maxMessageSize
          * @throws SpscQueueException on timeout, a closed queue, or a serialization failure
          */
         public function push($value, int $timeout = -1): self { }
@@ -1728,6 +1732,7 @@ namespace Swow
          * @param array $values values to serialize
          * @param int $timeout timeout in milliseconds, -1 waits forever
          * @return int number of values pushed
+         * @throws \ValueError when a serialized message exceeds maxMessageSize
          * @throws SpscQueueException on timeout, a closed queue, or an oversized batch
          */
         public function pushMany(array $values, int $timeout = -1): int { }
@@ -1782,7 +1787,11 @@ namespace Swow
          */
         public function __serialize(): array { }
 
-        /** Restore the queue from a name or shared object id. */
+        /**
+         * Restore the queue from a name or shared object id.
+         *
+         * @throws SpscQueueException when an operation is in progress
+         */
         public function __unserialize(array $data): void { }
 
         /** Return debug information. */
@@ -2049,7 +2058,11 @@ namespace Swow
         /** Serialize the futex by name or shared object id. */
         public function __serialize(): array { }
 
-        /** Restore the futex from a name or shared object id. */
+        /**
+         * Restore the futex from a name or shared object id.
+         *
+         * @throws \Swow\SyncException when a wait is in progress
+         */
         public function __unserialize(array $data): void { }
 
         /** Return debug information. */
@@ -2257,7 +2270,10 @@ namespace Swow
          */
         public function __serialize(): array { }
 
-        /** @param array<mixed, mixed>|array<mixed> $data */
+        /**
+         * @param array<mixed, mixed>|array<mixed> $data
+         * @throws \Error when the buffer is locked
+         */
         public function __unserialize(array $data): void { }
     }
 }
@@ -2423,13 +2439,15 @@ namespace Swow
          *  'peer_name'?: string,
          *  'peer_fingerprint'?: string|array<string, string>,
          *  'SNI_server_certs'?: array<string, string>|array<string, array{
-         *    'certificate'?: callable,
-         *    'certificate_key'?: callable
+         *    'certificate'?: string,
+         *    'certificate_key'?: string
          *   }>
          * } $options [optional]
          * The method ignores unknown options. verify_peer=true requires peer_name.
          *
          * @return static it returns itself
+         * @throws \ValueError when a path in crypto options or SNI_server_certs contains a null byte
+         * @throws SocketException when a path or SNI_server_certs entry is invalid, or the handshake fails
          */
         public function enableCrypto(?array $options = null): static { }
 
@@ -3387,6 +3405,7 @@ namespace Swow\Utils
 {
     final class Handler
     {
+        /** @throws \Error when constructed directly */
         protected function __construct() { }
 
         public function remove(): void { }
@@ -3401,6 +3420,8 @@ namespace Swow\Sync
          * Wait for the reference to be destroyed.
          *
          * @note context switching may happen here
+         *
+         * @throws \Swow\SyncException when waiting fails or is canceled
          */
         public static function wait(self &$ref, int $timeout = -1): void { }
 
@@ -3461,7 +3482,11 @@ namespace Swow\Sync
         /** Serialize the barrier by shared object id. */
         public function __serialize(): array { }
 
-        /** Restore the barrier from a shared object id. */
+        /**
+         * Restore the barrier from a shared object id.
+         *
+         * @throws \Swow\SyncException when a wait is in progress
+         */
         public function __unserialize(array $data): void { }
 
         /** Return debug information. */
@@ -3640,11 +3665,19 @@ namespace Swow\Http
         /**
          * Get the offset of the current data.
          *
+         * Cleared to 0 on non-data events, errors, and finish().
+         *
          * @return int the offset. Valid for data events only: URL, HEADER_FIELD, HEADER_VALUE, BODY.
          */
         public function getDataOffset(): int { }
 
-        /** @return int the length of the current data */
+        /**
+         * Get the length of the current data.
+         *
+         * Cleared to 0 on non-data events, errors, and finish().
+         *
+         * @return int the length of the current data
+         */
         public function getDataLength(): int { }
 
         /**
@@ -3733,7 +3766,7 @@ namespace Swow\WebSocket
         /**
          * Mask data.
          *
-         * An empty key gives the input unchanged. The default key is empty.
+         * An empty key returns the selected slice ($start, $length) unchanged. The default key is empty.
          *
          * @param string $maskingKey 0 or 4 bytes
          * @return string the masked data
@@ -3745,6 +3778,7 @@ namespace Swow\WebSocket
          * Unmask the buffer in place.
          *
          * @param string $maskingKey 0 or 4 bytes
+         * @throws \Error when the buffer is locked
          * @throws \ValueError when the key has another length
          */
         public static function unmask(\Swow\Buffer $data, int $start = 0, int $length = -1, string $maskingKey = '', int $index = 0): void { }
@@ -3838,6 +3872,10 @@ namespace Swow\WebSocket
 
         public function setRSV3(bool $rsv3): static { }
 
+        /**
+         * @throws \Error when the header is incomplete
+         * @throws \ValueError when the payload length exceeds PHP_INT_MAX
+         */
         public function getPayloadLength(): int { }
 
         /**
@@ -3849,6 +3887,7 @@ namespace Swow\WebSocket
 
         public function getMask(): bool { }
 
+        /** @throws \Error when the header is incomplete */
         public function getMaskingKey(): string { }
 
         /**
@@ -3949,7 +3988,12 @@ namespace Swow\Process
 
 namespace Swow\Process
 {
-    final class ChildProcess implements \Swow\Process\ProcessInterface
+    /**
+     * A spawned or forked child process.
+     *
+     * Calling instance methods on an unconstructed object throws ProcessException.
+     */
+    class ChildProcess implements \Swow\Process\ProcessInterface
     {
         /**
          * Spawn a command.

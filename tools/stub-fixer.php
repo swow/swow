@@ -398,8 +398,35 @@ PHP;
             }
             return null;
         }
+
+        public function leaveNode(Node $node)
+        {
+            $namespace = $this->namespace;
+            parent::leaveNode($node);
+            // Exclude PHP 8.6+ core Io\Poll classes taken over/polyfilled by Swow
+            if (
+                $node instanceof Node\Stmt\Namespace_ &&
+                ($namespace === 'Io' || $namespace === 'Io\Poll')
+            ) {
+                return NodeTraverser::REMOVE_NODE;
+            }
+            if (
+                $node instanceof Node\Stmt\Class_ &&
+                $namespace === self::GLOBAL_NAMESPACE_MAGIC &&
+                $node->name->name === 'StreamPollHandle'
+            ) {
+                return NodeTraverser::REMOVE_NODE;
+            }
+            if (
+                $node instanceof Node\Stmt\Namespace_ &&
+                $node->stmts === []
+            ) {
+                return NodeTraverser::REMOVE_NODE;
+            }
+            return null;
+        }
     });
-    $traverser->traverse($ast);
+    $ast = $traverser->traverse($ast);
 
     $prettyPrinter = new StubPrettierPrinter();
     return preg_replace('/ +\n/', "\n", $prettyPrinter->prettyPrintFile($ast));
