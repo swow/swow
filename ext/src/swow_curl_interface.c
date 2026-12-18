@@ -12,7 +12,7 @@
    +----------------------------------------------------------------------+
 */
 
-// from ext/curl/interface.c @ eb25d512886a2cde1628b36b6c34b61d26aa8038
+// from ext/curl/interface.c @ 2a09c74e2543ab362d79fa576133d55e94c949bb
 
 // @see: https://github.com/php/php-src/pull/13347
 #if !defined(__cplusplus) && !defined(_MSC_VER) && defined(HAVE_WTYPEDEF_REDEFINITION)
@@ -458,6 +458,10 @@ static zend_object *curl_clone_obj(zend_object *object) {
     clone_ch = swow_curl_from_obj(clone_object);
 
     ch = swow_curl_from_obj(object);
+    if (UNEXPECTED(ch->in_transfer)) {
+        zend_throw_error(NULL, "Cannot clone CurlHandle while transfer is in progress");
+        return &clone_ch->std;
+    }
     cp = curl_easy_duphandle(ch->cp);
     if (!cp) {
         zend_throw_exception(NULL, "Failed to clone CurlHandle", 0);
@@ -470,7 +474,12 @@ static zend_object *curl_clone_obj(zend_object *object) {
 
     postfields = &ch->postfields;
     if (Z_TYPE_P(postfields) != IS_UNDEF) {
-        if (build_mime_structure_from_hash(clone_ch, postfields) == FAILURE) {
+        zval postfields_copy;
+        zend_result build_result;
+        ZVAL_COPY(&postfields_copy, postfields);
+        build_result = build_mime_structure_from_hash(clone_ch, &postfields_copy);
+        zval_ptr_dtor(&postfields_copy);
+        if (build_result == FAILURE) {
             zend_throw_exception(NULL, "Failed to clone CurlHandle", 0);
             return &clone_ch->std;
         }
@@ -623,6 +632,10 @@ static size_t curl_write(char *data, size_t size, size_t nmemb, void *ctx)
             PHPWRITE(data, length);
             break;
         case PHP_CURL_FILE:
+            _swow_curl_verify_handlers(ch, /* reporterror */ true);
+            if (write_handler->method != PHP_CURL_FILE || write_handler->fp == NULL) {
+                return 0;
+            }
             return fwrite(data, size, nmemb, write_handler->fp);
         case PHP_CURL_RETURN:
             if (length > 0) {
@@ -902,6 +915,7 @@ static size_t curl_read(char *data, size_t size, size_t nmemb, void *ctx)
 
     switch (read_handler->method) {
         case PHP_CURL_DIRECT:
+            _swow_curl_verify_handlers(ch, /* reporterror */ true);
             if (read_handler->fp) {
                 length = fread(data, size, nmemb, read_handler->fp);
             }
@@ -973,9 +987,7 @@ static int curl_seek(void *clientp, curl_off_t offset, int origin)
     ZVAL_LONG(&args[1], offset);
     ZVAL_LONG(&args[2], origin);
 
-    ch->in_callback = true;
-    swow_call_known_fcc(&ch->handlers.seek, &retval, /* param_count */ 3, args, /* named_params */ NULL);
-    ch->in_callback = false;
+    swow_curl_call_callback(ch, &ch->handlers.seek, &retval, /* param_count */ 3, args);
 
     if (!Z_ISUNDEF(retval)) {
         _swow_curl_verify_handlers(ch, /* reporterror */ true);
@@ -1017,6 +1029,10 @@ static size_t curl_write_header(char *data, size_t size, size_t nmemb, void *ctx
             }
             break;
         case PHP_CURL_FILE:
+            _swow_curl_verify_handlers(ch, /* reporterror */ true);
+            if (write_handler->method != PHP_CURL_FILE || write_handler->fp == NULL) {
+                return 0;
+            }
             return fwrite(data, size, nmemb, write_handler->fp);
         case PHP_CURL_USER: {
             zval argv[2];
@@ -1201,6 +1217,8 @@ php_curl *swow_init_curl_handle_into_zval(zval *curl)
 void swow_init_curl_handle(php_curl *ch)
 {
     ch->multi = NULL;
+    ch->in_callback = false;
+    ch->in_transfer = false;
     ch->to_free = ecalloc(1, sizeof(struct _php_curl_free));
     ch->handlers.write = ecalloc(1, sizeof(php_curl_write));
     ch->handlers.write_header = ecalloc(1, sizeof(php_curl_write));
@@ -1410,6 +1428,20 @@ void _swow_setup_easy_copy_handlers(php_curl *ch, php_curl *source)
     (*source->clone)++;
 }
 
+void swow_curl_detach_denied_push_handle(php_curl *ch)
+{
+    /* libcurl frees the pushed CURL * when CURL_PUSH_DENY is returned;
+     * allocate an inert replacement handle only if userland retained ch */
+    if (GC_REFCOUNT(&ch->std) > 1) {
+        ch->cp = curl_easy_init();
+        if (ch->cp != NULL) {
+            _php_curl_set_default_options(ch);
+        }
+    } else {
+        ch->cp = NULL;
+    }
+}
+
 zend_long swow_curl_get_long(zval *zv)
 {
     if (EXPECTED(Z_TYPE_P(zv) == IS_LONG)) {
@@ -1522,21 +1554,28 @@ static inline CURLcode add_form_field(php_curl *ch, curl_mime *mime, zend_string
             php_error_docref(NULL, E_WARNING, "Invalid filename for key %s", ZSTR_VAL(string_key));
 #endif
         } else {
-            postval = Z_STR_P(prop);
+            zend_string *type_str = NULL;
+            zend_string *filename_str = NULL;
+
+            /* Retain property strings across php_stream_open_wrapper, which may suspend */
+            postval = zend_string_copy(Z_STR_P(prop));
 
             if (php_check_open_basedir(ZSTR_VAL(postval))) {
+                zend_string_release(postval);
                 return CURLE_ABORTED_BY_CALLBACK;
             }
 
             prop = zend_read_property(swow_curl_CURLFile_class, Z_OBJ_P(current), "mime", sizeof("mime")-1, 0, &rv);
             ZVAL_DEREF(prop);
             if (Z_TYPE_P(prop) == IS_STRING && Z_STRLEN_P(prop) > 0) {
-                type = Z_STRVAL_P(prop);
+                type_str = zend_string_copy(Z_STR_P(prop));
+                type = ZSTR_VAL(type_str);
             }
             prop = zend_read_property(swow_curl_CURLFile_class, Z_OBJ_P(current), "postname", sizeof("postname")-1, 0, &rv);
             ZVAL_DEREF(prop);
             if (Z_TYPE_P(prop) == IS_STRING && Z_STRLEN_P(prop) > 0) {
-                filename = Z_STRVAL_P(prop);
+                filename_str = zend_string_copy(Z_STR_P(prop));
+                filename = ZSTR_VAL(filename_str);
             }
 
             zval_ptr_dtor(&ch->postfields);
@@ -1556,11 +1595,18 @@ static inline CURLcode add_form_field(php_curl *ch, curl_mime *mime, zend_string
                 if (stream) {
                     php_stream_close(stream);
                 }
+                if (type_str != NULL) {
+                    zend_string_release(type_str);
+                }
+                if (filename_str != NULL) {
+                    zend_string_release(filename_str);
+                }
+                zend_string_release(postval);
                 return CURLE_OUT_OF_MEMORY;
             }
 
             cb_arg = emalloc(sizeof *cb_arg);
-            cb_arg->filename = zend_string_copy(postval);
+            cb_arg->filename = postval;
             cb_arg->stream = stream;
 
             if ((form_error = curl_mime_name(part, ZSTR_VAL(string_key))) != CURLE_OK
@@ -1568,6 +1614,12 @@ static inline CURLcode add_form_field(php_curl *ch, curl_mime *mime, zend_string
                 || (form_error = curl_mime_filename(part, filename ? filename : ZSTR_VAL(postval))) != CURLE_OK
                 || (form_error = curl_mime_type(part, type ? type : "application/octet-stream")) != CURLE_OK) {
                 error = form_error;
+            }
+            if (type_str != NULL) {
+                zend_string_release(type_str);
+            }
+            if (filename_str != NULL) {
+                zend_string_release(filename_str);
             }
             zend_llist_add_element(&ch->to_free->stream, &cb_arg);
         }
@@ -1684,6 +1736,12 @@ static inline zend_result build_mime_structure_from_hash(php_curl *ch, zval *zpo
             goto out_mime;
         }
     } ZEND_HASH_FOREACH_END();
+
+    if (UNEXPECTED(ch->in_callback || ch->in_transfer || ch->multi_in_flight)) {
+        curl_mime_free(mime);
+        zend_throw_error(NULL, "%s(): Attempt to set CURLOPT_POSTFIELDS while transfer is in progress", get_active_function_name());
+        return FAILURE;
+    }
 
     if ((*ch->clone) == 1) {
         zend_llist_clean(&ch->to_free->post);
@@ -2223,20 +2281,23 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
                         ZVAL_COPY(&ch->handlers.read->stream, zvalue);
                     }
                     break;
-                case CURLOPT_STDERR:
-                    if (!what) {
-                        if (!Z_ISUNDEF(ch->handlers.std_err)) {
-                            zval_ptr_dtor(&ch->handlers.std_err);
-                            ZVAL_UNDEF(&ch->handlers.std_err);
-                        }
-                    } else if (what->mode[0] != 'r' || what->mode[1] == '+') {
-                        zval_ptr_dtor(&ch->handlers.std_err);
-                        ZVAL_COPY(&ch->handlers.std_err, zvalue);
-                    } else {
+                case CURLOPT_STDERR: {
+                    if (what && what->mode[0] == 'r' && what->mode[1] != '+') {
                         zend_value_error("%s(): The file handle provided for CURLOPT_STDERR must be writable", get_active_function_name());
                         return FAILURE;
                     }
-                    ZEND_FALLTHROUGH;
+                    error = curl_easy_setopt(ch->cp, option, fp);
+                    if (error == CURLE_OK) {
+                        zval old_std_err = ch->handlers.std_err;
+                        if (what) {
+                            ZVAL_COPY(&ch->handlers.std_err, zvalue);
+                        } else {
+                            ZVAL_UNDEF(&ch->handlers.std_err);
+                        }
+                        zval_ptr_dtor(&old_std_err);
+                    }
+                    break;
+                }
                 default:
                     error = curl_easy_setopt(ch->cp, option, fp);
                     break;
@@ -2289,7 +2350,7 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
             } ZEND_HASH_FOREACH_END();
 
             if (slist) {
-                if ((*ch->clone) == 1) {
+                if ((*ch->clone) == 1 && !ch->in_callback && !ch->in_transfer && !ch->multi_in_flight) {
                     zend_hash_index_update_ptr(&ch->to_free->slist, option, slist);
                 } else {
                     zend_hash_next_index_insert_ptr(&ch->to_free->slist, slist);
@@ -2321,25 +2382,59 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
             break;
 #endif
 
-        case CURLOPT_POSTFIELDS:
+        case CURLOPT_POSTFIELDS: {
+            if (UNEXPECTED(ch->in_callback || ch->in_transfer || ch->multi_in_flight)) {
+                zend_throw_error(NULL, "%s(): Attempt to set CURLOPT_POSTFIELDS while transfer is in progress", get_active_function_name());
+                return FAILURE;
+            }
             if (Z_TYPE_P(zvalue) == IS_ARRAY) {
                 if (zend_hash_num_elements(Z_ARRVAL_P(zvalue)) == 0) {
+                    zval saved_postfields = ch->postfields;
+                    ZVAL_UNDEF(&ch->postfields);
                     /* no need to build the mime structure for empty hashtables;
                        also works around https://github.com/curl/curl/issues/6455 */
+                    if ((*ch->clone) == 1) {
+                        zend_llist_clean(&ch->to_free->post);
+                    }
                     curl_easy_setopt(ch->cp, CURLOPT_POSTFIELDS, "");
                     error = curl_easy_setopt(ch->cp, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t) 0);
+                    zval_ptr_dtor(&saved_postfields);
                 } else {
-                    return build_mime_structure_from_hash(ch, zvalue);
+                    zval saved_postfields = ch->postfields;
+                    ZVAL_UNDEF(&ch->postfields);
+                    zend_result ret = build_mime_structure_from_hash(ch, zvalue);
+                    if (UNEXPECTED(ret == FAILURE && Z_ISUNDEF(ch->postfields))) {
+                        ch->postfields = saved_postfields;
+                    } else {
+                        zval_ptr_dtor(&saved_postfields);
+                    }
+                    return ret;
                 }
             } else {
                 zend_string *tmp_str;
                 zend_string *str = zval_get_tmp_string(zvalue, &tmp_str);
+                if (UNEXPECTED(EG(exception))) {
+                    zend_tmp_string_release(tmp_str);
+                    return FAILURE;
+                }
+                if (UNEXPECTED(ch->in_callback || ch->in_transfer || ch->multi_in_flight)) {
+                    zend_tmp_string_release(tmp_str);
+                    zend_throw_error(NULL, "%s(): Attempt to set CURLOPT_POSTFIELDS while transfer is in progress", get_active_function_name());
+                    return FAILURE;
+                }
+                zval saved_postfields = ch->postfields;
+                ZVAL_UNDEF(&ch->postfields);
+                if ((*ch->clone) == 1) {
+                    zend_llist_clean(&ch->to_free->post);
+                }
                 /* with curl 7.17.0 and later, we can use COPYPOSTFIELDS, but we have to provide size before */
                 error = curl_easy_setopt(ch->cp, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t) ZSTR_LEN(str));
                 error = curl_easy_setopt(ch->cp, CURLOPT_COPYPOSTFIELDS, ZSTR_VAL(str));
                 zend_tmp_string_release(tmp_str);
+                zval_ptr_dtor(&saved_postfields);
             }
             break;
+        }
 
         case CURLOPT_RETURNTRANSFER:
             if (zend_is_true(zvalue)) {
@@ -2416,14 +2511,14 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
 
                 php_curlsh *sh = Z_CURL_SHARE_P(zvalue);
 
-                curl_easy_setopt(ch->cp, CURLOPT_SHARE, sh->share);
-
-                if (ch->share) {
-                    OBJ_RELEASE(&ch->share->std);
+                error = curl_easy_setopt(ch->cp, CURLOPT_SHARE, sh->share);
+                if (error == CURLE_OK) {
+                    if (ch->share) {
+                        OBJ_RELEASE(&ch->share->std);
+                    }
+                    GC_ADDREF(&sh->std);
+                    ch->share = sh;
                 }
-
-                GC_ADDREF(&sh->std);
-                ch->share = sh;
             }
             break;
 
@@ -2488,6 +2583,11 @@ PHP_FUNCTION(swow_curl_setopt)
 
     ch = Z_CURL_P(zid);
 
+    if (UNEXPECTED(ch->in_transfer && !ch->in_callback)) {
+        zend_throw_error(NULL, "%s(): Attempt to modify cURL handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
+
     RETURN_BOOL(_php_curl_setopt(ch, options, zvalue, 0) == SUCCESS);
 }
 /* }}} */
@@ -2506,6 +2606,11 @@ PHP_FUNCTION(swow_curl_setopt_array)
     ZEND_PARSE_PARAMETERS_END();
 
     ch = Z_CURL_P(zid);
+
+    if (UNEXPECTED(ch->in_transfer && !ch->in_callback)) {
+        zend_throw_error(NULL, "%s(): Attempt to modify cURL handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
 
     ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(arr), option, string_key, entry) {
         if (UNEXPECTED(string_key)) {
@@ -2551,6 +2656,15 @@ PHP_FUNCTION(swow_curl_exec)
 
     ch = Z_CURL_P(zid);
 
+    if (UNEXPECTED(ch->in_callback)) {
+        zend_throw_error(NULL, "%s(): Attempt to execute cURL handle from a callback", get_active_function_name());
+        RETURN_THROWS();
+    }
+    if (UNEXPECTED(ch->in_transfer || ch->in_multi)) {
+        zend_throw_error(NULL, "%s(): Attempt to execute cURL handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
+
     _swow_curl_verify_handlers(ch, /* reporterror */ true);
 
     _swow_curl_cleanup_handle(ch);
@@ -2558,13 +2672,19 @@ PHP_FUNCTION(swow_curl_exec)
     if (ch->multi == NULL) {
         ch->multi = cat_curl_multi_init();
     }
+    GC_ADDREF(&ch->std);
+    ch->in_transfer = true;
     error = ch->multi != NULL ? cat_curl_easy_perform_ex(ch->cp, ch->multi) : CURLE_OUT_OF_MEMORY;
+    ch->in_transfer = false;
     SAVE_CURL_ERROR(ch, error);
 
     if (error != CURLE_OK) {
         smart_str_free(&ch->handlers.write->buf);
+        OBJ_RELEASE(&ch->std);
         RETURN_FALSE;
     }
+
+    _swow_curl_verify_handlers(ch, /* reporterror */ true);
 
     if (!Z_ISUNDEF(ch->handlers.std_err)) {
         php_stream  *stream;
@@ -2576,7 +2696,9 @@ PHP_FUNCTION(swow_curl_exec)
 
     if (ch->handlers.write->method == PHP_CURL_RETURN && ch->handlers.write->buf.s) {
         smart_str_0(&ch->handlers.write->buf);
-        RETURN_STR_COPY(ch->handlers.write->buf.s);
+        RETVAL_STR_COPY(ch->handlers.write->buf.s);
+        OBJ_RELEASE(&ch->std);
+        return;
     }
 
     /* flush the file handle, so any remaining data is synched to disk */
@@ -2588,10 +2710,11 @@ PHP_FUNCTION(swow_curl_exec)
     }
 
     if (ch->handlers.write->method == PHP_CURL_RETURN) {
-        RETURN_EMPTY_STRING();
+        RETVAL_EMPTY_STRING();
     } else {
-        RETURN_TRUE;
+        RETVAL_TRUE;
     }
+    OBJ_RELEASE(&ch->std);
 }
 /* }}} */
 
@@ -2949,6 +3072,10 @@ PHP_FUNCTION(swow_curl_close)
         zend_throw_error(NULL, "%s(): Attempt to close cURL handle from a callback", get_active_function_name());
         RETURN_THROWS();
     }
+    if (UNEXPECTED(ch->in_transfer)) {
+        zend_throw_error(NULL, "%s(): Attempt to close cURL handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
 }
 /* }}} */
 
@@ -2960,18 +3087,22 @@ static void curl_free_obj(zend_object *object)
     fprintf(stderr, "DTOR CALLED, ch = %p\n", (void *) ch);
 #endif
 
-    if (!ch->cp) {
-        /* Can happen if constructor throws. */
+    if (!ch->to_free) {
+        /* Can happen if constructor or clone throws before swow_init_curl_handle(). */
         zend_object_std_dtor(&ch->std);
         return;
     }
 
-    _swow_curl_verify_handlers(ch, /* reporterror */ false);
+    if (ch->cp != NULL) {
+        _swow_curl_verify_handlers(ch, /* reporterror */ false);
+    }
 
     if (ch->multi != NULL) {
         cat_curl_multi_cleanup(ch->multi);
     }
-    curl_easy_cleanup(ch->cp);
+    if (ch->cp != NULL) {
+        curl_easy_cleanup(ch->cp);
+    }
 
     /* cURL destructors should be invoked only by last curl handle */
     if (--(*ch->clone) == 0) {
@@ -3143,8 +3274,17 @@ PHP_FUNCTION(swow_curl_reset)
         zend_throw_error(NULL, "%s(): Attempt to reset cURL handle from a callback", get_active_function_name());
         RETURN_THROWS();
     }
+    if (UNEXPECTED(ch->in_transfer || ch->multi_in_flight)) {
+        zend_throw_error(NULL, "%s(): Attempt to reset cURL handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
 
     curl_easy_reset(ch->cp);
+    zval_ptr_dtor(&ch->postfields);
+    ZVAL_UNDEF(&ch->postfields);
+    if ((*ch->clone) == 1) {
+        zend_llist_clean(&ch->to_free->post);
+    }
     zval_ptr_dtor(&ch->private_data);
     ZVAL_UNDEF(&ch->private_data);
     _php_curl_reset_handlers(ch);

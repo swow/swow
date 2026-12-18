@@ -120,6 +120,9 @@ typedef struct {
     struct _php_curl_send_headers header;
     struct _php_curl_error        err;
     bool                     in_callback;
+    bool                     in_transfer;
+    bool                     in_multi;
+    bool                     multi_in_flight;
     uint32_t*                     clone;
     zval                          postfields;
     /* For CURLOPT_PRIVATE */
@@ -142,6 +145,7 @@ typedef struct {
     struct {
         int no;
     } err;
+    bool in_transfer;
     zend_object std;
 } php_curlm;
 
@@ -159,6 +163,7 @@ void _swow_curl_cleanup_handle(php_curl *);
 void _swow_curl_multi_cleanup_list(void *data);
 void _swow_curl_verify_handlers(php_curl *ch, bool reporterror);
 void _swow_setup_easy_copy_handlers(php_curl *ch, php_curl *source);
+void swow_curl_detach_denied_push_handle(php_curl *ch);
 
 /* Consumes `zv` */
 zend_long swow_curl_get_long(zval *zv);

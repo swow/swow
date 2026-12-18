@@ -98,6 +98,11 @@ PHP_FUNCTION(swow_curl_multi_add_handle)
     mh = Z_CURL_MULTI_P(z_mh);
     ch = Z_CURL_P(z_ch);
 
+    if (UNEXPECTED(mh->in_transfer || ch->in_transfer)) {
+        zend_throw_error(NULL, "%s(): Attempt to modify cURL handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
+
     _swow_curl_verify_handlers(ch, /* reporterror */ true);
 
     _swow_curl_cleanup_handle(ch);
@@ -106,6 +111,8 @@ PHP_FUNCTION(swow_curl_multi_add_handle)
     SAVE_CURLM_ERROR(mh, error);
 
     if (error == CURLM_OK) {
+        ch->in_multi = true;
+        ch->multi_in_flight = false;
         Z_ADDREF_P(z_ch);
         zend_llist_add_element(&mh->easyh, z_ch);
     }
@@ -117,7 +124,10 @@ PHP_FUNCTION(swow_curl_multi_add_handle)
 void _swow_curl_multi_cleanup_list(void *data) /* {{{ */
 {
     zval *z_ch = (zval *)data;
+    php_curl *ch = Z_CURL_P(z_ch);
 
+    ch->in_multi = false;
+    ch->multi_in_flight = false;
     zval_ptr_dtor(z_ch);
 }
 /* }}} */
@@ -168,6 +178,11 @@ PHP_FUNCTION(swow_curl_multi_remove_handle)
     mh = Z_CURL_MULTI_P(z_mh);
     ch = Z_CURL_P(z_ch);
 
+    if (UNEXPECTED(mh->in_transfer || ch->in_transfer)) {
+        zend_throw_error(NULL, "%s(): Attempt to modify cURL handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
+
     error = curl_multi_remove_handle(mh->multi, ch->cp);
     SAVE_CURLM_ERROR(mh, error);
 
@@ -203,6 +218,34 @@ PHP_FUNCTION(swow_curl_multi_get_handles)
     }
 }
 
+static void swow_curl_multi_enter_transfer(php_curlm *mh)
+{
+    zend_llist_position pos;
+    zval *pz_ch;
+
+    GC_ADDREF(&mh->std);
+    mh->in_transfer = true;
+    for (pz_ch = (zval *) zend_llist_get_first_ex(&mh->easyh, &pos); pz_ch;
+        pz_ch = (zval *) zend_llist_get_next_ex(&mh->easyh, &pos)) {
+        php_curl *ch = Z_CURL_P(pz_ch);
+        ch->in_transfer = true;
+    }
+}
+
+static void swow_curl_multi_leave_transfer(php_curlm *mh)
+{
+    zend_llist_position pos;
+    zval *pz_ch;
+
+    for (pz_ch = (zval *) zend_llist_get_first_ex(&mh->easyh, &pos); pz_ch;
+        pz_ch = (zval *) zend_llist_get_next_ex(&mh->easyh, &pos)) {
+        php_curl *ch = Z_CURL_P(pz_ch);
+        ch->in_transfer = false;
+    }
+    mh->in_transfer = false;
+    OBJ_RELEASE(&mh->std);
+}
+
 /* {{{ Get all the sockets associated with the cURL extension, which can then be "selected" */
 PHP_FUNCTION(swow_curl_multi_select)
 {
@@ -220,6 +263,11 @@ PHP_FUNCTION(swow_curl_multi_select)
 
     mh = Z_CURL_MULTI_P(z_mh);
 
+    if (UNEXPECTED(mh->in_transfer)) {
+        zend_throw_error(NULL, "%s(): Attempt to select cURL multi handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
+
     if (!(timeout >= 0.0 && timeout <= (INT_MAX / 1000.0))) {
 #if PHP_VERSION_ID >= 80400
         zend_argument_value_error(2, "must be between 0 and %d", (int) ceilf((double) INT_MAX / 1000));
@@ -233,7 +281,23 @@ PHP_FUNCTION(swow_curl_multi_select)
 #endif
     }
 
+    {
+        zend_llist_position pos;
+        zval *pz_ch;
+
+        for (pz_ch = (zval *) zend_llist_get_first_ex(&mh->easyh, &pos); pz_ch;
+            pz_ch = (zval *) zend_llist_get_next_ex(&mh->easyh, &pos)) {
+            php_curl *ch = Z_CURL_P(pz_ch);
+            if (UNEXPECTED(ch->in_transfer)) {
+                zend_throw_error(NULL, "%s(): Attempt to use cURL handle while transfer is in progress", get_active_function_name());
+                RETURN_THROWS();
+            }
+        }
+    }
+
+    swow_curl_multi_enter_transfer(mh);
     error = cat_curl_multi_wait(mh->multi, NULL, 0, (int) (timeout * 1000.0), &numfds);
+    swow_curl_multi_leave_transfer(mh);
     if (CURLM_OK != error) {
         SAVE_CURLM_ERROR(mh, error);
         RETURN_LONG(-1);
@@ -259,6 +323,11 @@ PHP_FUNCTION(swow_curl_multi_exec)
 
     mh = Z_CURL_MULTI_P(z_mh);
 
+    if (UNEXPECTED(mh->in_transfer)) {
+        zend_throw_error(NULL, "%s(): Attempt to execute cURL multi handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
+
     {
         zend_llist_position pos;
         php_curl *ch;
@@ -267,6 +336,10 @@ PHP_FUNCTION(swow_curl_multi_exec)
         for (pz_ch = (zval *)zend_llist_get_first_ex(&mh->easyh, &pos); pz_ch;
             pz_ch = (zval *)zend_llist_get_next_ex(&mh->easyh, &pos)) {
             ch = Z_CURL_P(pz_ch);
+            if (UNEXPECTED(ch->in_transfer)) {
+                zend_throw_error(NULL, "%s(): Attempt to execute cURL handle while transfer is in progress", get_active_function_name());
+                RETURN_THROWS();
+            }
 
             _swow_curl_verify_handlers(ch, /* reporterror */ true);
         }
@@ -283,7 +356,25 @@ PHP_FUNCTION(swow_curl_multi_exec)
         zend_argument_type_error(2, "must be of type int, %s given", zend_zval_value_name(z_still_running));
         RETURN_THROWS();
     }
+    swow_curl_multi_enter_transfer(mh);
+    {
+        zend_llist_position pos;
+        zval *pz_ch;
+        for (pz_ch = (zval *) zend_llist_get_first_ex(&mh->easyh, &pos); pz_ch;
+            pz_ch = (zval *) zend_llist_get_next_ex(&mh->easyh, &pos)) {
+            Z_CURL_P(pz_ch)->multi_in_flight = true;
+        }
+    }
     error = cat_curl_multi_perform(mh->multi, &still_running);
+    if (error == CURLM_OK && still_running == 0) {
+        zend_llist_position pos;
+        zval *pz_ch;
+        for (pz_ch = (zval *) zend_llist_get_first_ex(&mh->easyh, &pos); pz_ch;
+            pz_ch = (zval *) zend_llist_get_next_ex(&mh->easyh, &pos)) {
+            Z_CURL_P(pz_ch)->multi_in_flight = false;
+        }
+    }
+    swow_curl_multi_leave_transfer(mh);
     ZEND_TRY_ASSIGN_REF_LONG(z_still_running, still_running);
 
     SAVE_CURLM_ERROR(mh, error);
@@ -352,6 +443,9 @@ PHP_FUNCTION(swow_curl_multi_info_read)
         if (pz_ch != NULL) {
             /* we must save result to be able to read error message */
             ch = Z_CURL_P(pz_ch);
+            if (tmp_msg->msg == CURLMSG_DONE) {
+                ch->multi_in_flight = false;
+            }
             SAVE_CURL_ERROR(ch, tmp_msg->data.result);
 
             Z_ADDREF_P(pz_ch);
@@ -375,6 +469,11 @@ PHP_FUNCTION(swow_curl_multi_close)
     ZEND_PARSE_PARAMETERS_END();
 
     mh = Z_CURL_MULTI_P(z_mh);
+
+    if (UNEXPECTED(mh->in_transfer)) {
+        zend_throw_error(NULL, "%s(): Attempt to close cURL multi handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
 
     for (pz_ch = (zval *)zend_llist_get_first_ex(&mh->easyh, &pos); pz_ch;
         pz_ch = (zval *)zend_llist_get_next_ex(&mh->easyh, &pos)) {
@@ -453,19 +552,30 @@ static int _php_server_push_callback(CURL *parent_ch, CURL *easy, size_t num_hea
 
     ZEND_ASSERT(pz_parent_ch);
     zval call_args[3] = {*pz_parent_ch, pz_ch, headers};
+    ZVAL_UNDEF(&retval);
 
-    swow_call_known_fcc(&mh->handlers.server_push, &retval, /* param_count */ 3, call_args, /* named_params */ NULL);
+    GC_ADDREF(&mh->std);
+    ch->in_callback = true;
+    ch->in_transfer = true;
+    swow_fcall_info_cache fcc_copy;
+    swow_fcc_dup(&fcc_copy, &mh->handlers.server_push);
+    swow_call_known_fcc(&fcc_copy, &retval, /* param_count */ 3, call_args, /* named_params */ NULL);
+    swow_fcc_dtor(&fcc_copy);
+    ch->in_callback = false;
     zval_ptr_dtor_nogc(&headers);
 
-    if (!Z_ISUNDEF(retval)) {
-        if (CURL_PUSH_DENY != swow_curl_get_long(&retval)) {
-            rval = CURL_PUSH_OK;
-            zend_llist_add_element(&mh->easyh, &pz_ch);
-        } else {
-            /* libcurl will free this easy handle, avoid double free */
-            ch->cp = NULL;
-        }
+    if (!Z_ISUNDEF(retval) && CURL_PUSH_DENY != swow_curl_get_long(&retval) && !EG(exception)) {
+        rval = CURL_PUSH_OK;
+        ch->in_multi = true;
+        ch->multi_in_flight = true;
+        ch->in_transfer = mh->in_transfer;
+        zend_llist_add_element(&mh->easyh, &pz_ch);
+    } else {
+        ch->in_transfer = false;
+        swow_curl_detach_denied_push_handle(ch);
+        zval_ptr_dtor(&pz_ch);
     }
+    OBJ_RELEASE(&mh->std);
 
     return rval;
 }
@@ -548,6 +658,11 @@ PHP_FUNCTION(swow_curl_multi_setopt)
     ZEND_PARSE_PARAMETERS_END();
 
     mh = Z_CURL_MULTI_P(z_mh);
+
+    if (UNEXPECTED(mh->in_transfer)) {
+        zend_throw_error(NULL, "%s(): Attempt to modify cURL multi handle while transfer is in progress", get_active_function_name());
+        RETURN_THROWS();
+    }
 
     RETURN_BOOL(_php_curl_multi_setopt(mh, options, zvalue));
 }
