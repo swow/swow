@@ -22,13 +22,31 @@
 #include "swow_stream.h"
 
 #include "zend_list.h"
+#include "ext/standard/file.h"
 #include "ext/standard/proc_open.h"
 
 #ifdef HAVE_SYS_WAIT_H
 #  include <sys/wait.h>
 #endif
 
+CAT_GLOBALS_STRUCT_BEGIN(swow_proc_open) {
+    HashTable closing_procs;
+} CAT_GLOBALS_STRUCT_END(swow_proc_open);
+
+static CAT_GLOBALS_DECLARE(swow_proc_open);
+
+#define SWOW_PROC_OPEN_G(x) CAT_GLOBALS_GET(swow_proc_open, x)
+
 static int le_proc_open = -1;
+
+static bool swow_proc_open_pipe_must_not_close(const zend_resource *pipe)
+{
+    if (pipe->type != php_file_le_stream() && pipe->type != php_file_le_pstream()) {
+        return false;
+    }
+    const php_stream *stream = (const php_stream *) pipe->ptr;
+    return stream != NULL && (stream->flags & PHP_STREAM_FLAG_NO_FCLOSE) != 0;
+}
 
 static int swow_proc_open_rsrc_close(php_process_handle *proc)
 {
@@ -38,13 +56,20 @@ static int swow_proc_open_rsrc_close(php_process_handle *proc)
     int wstatus;
     pid_t wait_pid;
 #endif
+    bool pipe_kept_open = false;
 
     /* Close all handles to avoid a deadlock */
     for (int i = 0; i < proc->npipes; i++) {
-        if (proc->pipes[i] != NULL) {
-            GC_DELREF(proc->pipes[i]);
-            zend_list_close(proc->pipes[i]);
+        zend_resource *pipe = proc->pipes[i];
+        if (pipe != NULL) {
             proc->pipes[i] = NULL;
+            if (swow_proc_open_pipe_must_not_close(pipe)) {
+                zend_list_delete(pipe);
+                pipe_kept_open = true;
+            } else {
+                GC_DELREF(pipe);
+                zend_list_close(pipe);
+            }
         }
     }
 
@@ -52,7 +77,9 @@ static int swow_proc_open_rsrc_close(php_process_handle *proc)
     // FIXME: may block on Windows
     // 1. wait in a new thread
     // 2. use RegisterWaitForSingleObject()
-    WaitForSingleObject(proc->childHandle, INFINITE);
+    if (!pipe_kept_open) {
+        WaitForSingleObject(proc->childHandle, INFINITE);
+    }
     GetExitCodeProcess(proc->childHandle, &wstatus);
     if (wstatus == STILL_ACTIVE) {
         wstatus = -1;
@@ -68,7 +95,7 @@ static int swow_proc_open_rsrc_close(php_process_handle *proc)
         return WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : wstatus;
     }
 # endif
-    wait_pid = cat_os_waitpid(proc->child, &wstatus, 0);
+    wait_pid = cat_os_waitpid(proc->child, &wstatus, pipe_kept_open ? WNOHANG : 0);
 
     if (wait_pid <= 0) {
         return -1;
@@ -84,19 +111,39 @@ static int swow_proc_open_rsrc_close(php_process_handle *proc)
 PHP_FUNCTION(swow_proc_close)
 {
     zval *z_proc;
+    zend_resource *res;
     php_process_handle *proc;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_RESOURCE(z_proc)
     ZEND_PARSE_PARAMETERS_END();
 
-    proc = (php_process_handle *) zend_fetch_resource(Z_RES_P(z_proc), "process", le_proc_open);
+    res = Z_RES_P(z_proc);
+    proc = (php_process_handle *) zend_fetch_resource(res, "process", le_proc_open);
     if (proc == NULL) {
         RETURN_THROWS();
     }
 
+    if (zend_hash_index_exists(&SWOW_PROC_OPEN_G(closing_procs), (zend_ulong) (uintptr_t) proc)) {
+        php_error_docref(NULL, E_WARNING, "Cannot close the process while another close is already in progress");
+        RETURN_LONG(-1);
+    }
+
+    for (int i = 0; i < proc->npipes; i++) {
+        if (proc->pipes[i] != NULL && swow_proc_open_pipe_must_not_close(proc->pipes[i])) {
+            php_error_docref(NULL, E_WARNING, "Cannot close the process, as one of its pipes must not be manually closed");
+            RETURN_LONG(-1);
+        }
+    }
+
+    zend_hash_index_add_empty_element(&SWOW_PROC_OPEN_G(closing_procs), (zend_ulong) (uintptr_t) proc);
+    GC_ADDREF(res);
     int status = swow_proc_open_rsrc_close(proc);
-    zend_list_close(Z_RES_P(z_proc));
+    zend_hash_index_del(&SWOW_PROC_OPEN_G(closing_procs), (zend_ulong) (uintptr_t) proc);
+    if (res->type == le_proc_open) {
+        zend_list_close(res);
+    }
+    zend_list_delete(res);
     RETURN_LONG(status);
 }
 /* }}} */
@@ -122,6 +169,8 @@ PHP_FUNCTION(swow_proc_open)
 
 zend_result swow_proc_open_module_init(INIT_FUNC_ARGS)
 {
+    CAT_GLOBALS_REGISTER(swow_proc_open);
+
     le_proc_open = zend_fetch_list_dtor_id("process");
 
     if (!cat_os_wait_module_init()) {
@@ -144,12 +193,17 @@ zend_result swow_proc_open_module_shutdown(INIT_FUNC_ARGS)
         return FAILURE;
     }
 
+    CAT_GLOBALS_UNREGISTER(swow_proc_open);
+
     return SUCCESS;
 }
 
 zend_result swow_proc_open_runtime_init(INIT_FUNC_ARGS)
 {
+    zend_hash_init(&SWOW_PROC_OPEN_G(closing_procs), 0, NULL, NULL, 0);
+
     if (!cat_os_wait_runtime_init()) {
+        zend_hash_destroy(&SWOW_PROC_OPEN_G(closing_procs));
         return FAILURE;
     }
 
@@ -158,9 +212,13 @@ zend_result swow_proc_open_runtime_init(INIT_FUNC_ARGS)
 
 zend_result swow_proc_open_runtime_shutdown(INIT_FUNC_ARGS)
 {
+    zend_result ret = SUCCESS;
+
     if (!cat_os_wait_runtime_shutdown()) {
-        return FAILURE;
+        ret = FAILURE;
     }
 
-    return SUCCESS;
+    zend_hash_destroy(&SWOW_PROC_OPEN_G(closing_procs));
+
+    return ret;
 }
