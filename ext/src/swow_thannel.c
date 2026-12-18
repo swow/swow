@@ -37,6 +37,7 @@ struct swow_thannel_s {
 
 typedef struct swow_thannel_object_s {
     swow_thannel_t *thannel;
+    uint32_t pending;
     zend_object std;
 } swow_thannel_object_t;
 
@@ -57,8 +58,10 @@ static cat_bool_t swow_thannel_free(swow_shared_object_t *object)
 {
     swow_thannel_t *thannel = (swow_thannel_t *) object;
 
-    if (cat_thread_wait_is_parked(&thannel->thannel.readable.wait) ||
-        cat_thread_wait_is_parked(&thannel->thannel.writable.wait)) {
+    if (cat_thread_wait_is_parked(&thannel->thannel.mutex.wait) ||
+        cat_thread_wait_is_parked(&thannel->thannel.readable.wait) ||
+        cat_thread_wait_is_parked(&thannel->thannel.writable.wait) ||
+        cat_atomic_bool_load(&thannel->thannel.mutex.held)) {
         php_error_docref(NULL, E_WARNING, "Thannel is waited on and was not destroyed");
         return cat_false;
     }
@@ -74,6 +77,7 @@ static zend_object *swow_thannel_create_object(zend_class_entry *ce)
         swow_object_alloc(swow_thannel_object_t, ce, swow_thannel_handlers);
 
     s_thannel->thannel = NULL;
+    s_thannel->pending = 0;
 
     return &s_thannel->std;
 }
@@ -85,6 +89,7 @@ static void swow_thannel_free_object(zend_object *object)
     if (s_thannel->thannel != NULL) {
         swow_shared_object_release(&s_thannel->thannel->object);
         s_thannel->thannel = NULL;
+        s_thannel->pending = 0;
     }
 
     zend_object_std_dtor(&s_thannel->std);
@@ -163,6 +168,9 @@ static cat_bool_t swow_thannel_unserialize_value(
         }
         ZVAL_UNDEF(return_value);
         return cat_false;
+    }
+    if (UNEXPECTED(Z_ISREF_P(return_value))) {
+        zend_unwrap_reference(return_value);
     }
 
     return cat_true;
@@ -282,26 +290,37 @@ static PHP_METHOD(Swow_Thannel, push)
         RETURN_THROWS();
     }
 
-    PHP_VAR_SERIALIZE_INIT(var_hash);
-    php_var_serialize(&buf, z_data, &var_hash);
-    PHP_VAR_SERIALIZE_DESTROY(var_hash);
+    {
+        swow_thannel_t *thannel = s_thannel->thannel;
+        cat_bool_t ok;
 
-    if (EG(exception) != NULL || buf.s == NULL) {
-        smart_str_free(&buf);
-        if (EG(exception) == NULL) {
-            zend_throw_exception(swow_thannel_exception_ce, "Failed to serialize the message", 0);
+        swow_shared_object_addref(&thannel->object);
+        s_thannel->pending++;
+
+        PHP_VAR_SERIALIZE_INIT(var_hash);
+        php_var_serialize(&buf, z_data, &var_hash);
+        PHP_VAR_SERIALIZE_DESTROY(var_hash);
+
+        if (EG(exception) != NULL || buf.s == NULL) {
+            s_thannel->pending--;
+            swow_shared_object_release(&thannel->object);
+            smart_str_free(&buf);
+            if (EG(exception) == NULL) {
+                zend_throw_exception(swow_thannel_exception_ce, "Failed to serialize the message", 0);
+            }
+            RETURN_THROWS();
         }
-        RETURN_THROWS();
-    }
 
-    if (!swow_thannel_push(s_thannel->thannel, ZSTR_VAL(buf.s), ZSTR_LEN(buf.s),
-                           (cat_timeout_t) timeout)) {
+        ok = swow_thannel_push(thannel, ZSTR_VAL(buf.s), ZSTR_LEN(buf.s), (cat_timeout_t) timeout);
+        s_thannel->pending--;
+        swow_shared_object_release(&thannel->object);
         smart_str_free(&buf);
-        swow_throw_exception_with_last(swow_thannel_exception_ce);
-        RETURN_THROWS();
-    }
 
-    smart_str_free(&buf);
+        if (!ok) {
+            swow_throw_exception_with_last(swow_thannel_exception_ce);
+            RETURN_THROWS();
+        }
+    }
 
     RETURN_THIS();
 }
@@ -323,9 +342,20 @@ static PHP_METHOD(Swow_Thannel, pop)
         RETURN_THROWS();
     }
 
-    if (!swow_thannel_pop(s_thannel->thannel, &data, &size, (cat_timeout_t) timeout)) {
-        swow_throw_exception_with_last(swow_thannel_exception_ce);
-        RETURN_THROWS();
+    {
+        swow_thannel_t *thannel = s_thannel->thannel;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&thannel->object);
+        s_thannel->pending++;
+        ok = swow_thannel_pop(thannel, &data, &size, (cat_timeout_t) timeout);
+        s_thannel->pending--;
+        swow_shared_object_release(&thannel->object);
+
+        if (!ok) {
+            swow_throw_exception_with_last(swow_thannel_exception_ce);
+            RETURN_THROWS();
+        }
     }
 
     if (data == NULL || size == 0) {
@@ -336,27 +366,14 @@ static PHP_METHOD(Swow_Thannel, pop)
         RETURN_THROWS();
     }
 
-    ZVAL_UNDEF(return_value);
-    {
-        php_unserialize_data_t var_hash;
-        const unsigned char *p = (const unsigned char *) data;
-        cat_bool_t ok;
-
-        PHP_VAR_UNSERIALIZE_INIT(var_hash);
-        ok = php_var_unserialize(return_value, &p, p + size, &var_hash);
-        PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
-
+    if (unlikely(!swow_thannel_unserialize_value(return_value, data, size))) {
         cat_sys_free(data);
-
-        if (!ok) {
-            if (Z_TYPE_P(return_value) != IS_UNDEF) {
-                zval_ptr_dtor(return_value);
-            }
-            ZVAL_UNDEF(return_value);
+        if (EG(exception) == NULL) {
             zend_throw_exception(swow_thannel_exception_ce, "Failed to unserialize the message", 0);
-            RETURN_THROWS();
         }
+        RETURN_THROWS();
     }
+    cat_sys_free(data);
 }
 
 static PHP_METHOD(Swow_Thannel, pushMany)
@@ -388,23 +405,36 @@ static PHP_METHOD(Swow_Thannel, pushMany)
 
     buffers = (smart_str *) ecalloc(count, sizeof(*buffers));
     items = (cat_thannel_item_t *) ecalloc(count, sizeof(*items));
+    {
+        swow_thannel_t *thannel = s_thannel->thannel;
+        cat_bool_t ok;
 
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(values), value) {
-        if (unlikely(!swow_thannel_serialize_value(value, &buffers[i]))) {
-            if (EG(exception) == NULL) {
-                zend_throw_exception(swow_thannel_exception_ce,
-                                     "Failed to serialize the message", 0);
+        swow_shared_object_addref(&thannel->object);
+        s_thannel->pending++;
+
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(values), value) {
+            if (unlikely(!swow_thannel_serialize_value(value, &buffers[i]))) {
+                s_thannel->pending--;
+                swow_shared_object_release(&thannel->object);
+                if (EG(exception) == NULL) {
+                    zend_throw_exception(swow_thannel_exception_ce,
+                                         "Failed to serialize the message", 0);
+                }
+                goto _serialize_error;
             }
+            items[i].data = ZSTR_VAL(buffers[i].s);
+            items[i].size = ZSTR_LEN(buffers[i].s);
+            i++;
+        } ZEND_HASH_FOREACH_END();
+
+        ok = cat_thannel_pushv(&thannel->thannel, items, count, timeout);
+        s_thannel->pending--;
+        swow_shared_object_release(&thannel->object);
+
+        if (unlikely(!ok)) {
+            swow_throw_exception_with_last(swow_thannel_exception_ce);
             goto _serialize_error;
         }
-        items[i].data = ZSTR_VAL(buffers[i].s);
-        items[i].size = ZSTR_LEN(buffers[i].s);
-        i++;
-    } ZEND_HASH_FOREACH_END();
-
-    if (unlikely(!cat_thannel_pushv(&s_thannel->thannel->thannel, items, count, timeout))) {
-        swow_throw_exception_with_last(swow_thannel_exception_ce);
-        goto _serialize_error;
     }
 
     for (i = 0; i < count; i++) {
@@ -448,12 +478,21 @@ static PHP_METHOD(Swow_Thannel, popMany)
     }
 
     items = (cat_thannel_item_t *) ecalloc((size_t) max, sizeof(*items));
-    if (unlikely(!cat_thannel_popv(
-                     &s_thannel->thannel->thannel, items,
-                     (size_t) max, &count, timeout))) {
-        efree(items);
-        swow_throw_exception_with_last(swow_thannel_exception_ce);
-        RETURN_THROWS();
+    {
+        swow_thannel_t *thannel = s_thannel->thannel;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&thannel->object);
+        s_thannel->pending++;
+        ok = cat_thannel_popv(&thannel->thannel, items, (size_t) max, &count, timeout);
+        s_thannel->pending--;
+        swow_shared_object_release(&thannel->object);
+
+        if (unlikely(!ok)) {
+            efree(items);
+            swow_throw_exception_with_last(swow_thannel_exception_ce);
+            RETURN_THROWS();
+        }
     }
 
     array_init(return_value);
@@ -499,13 +538,23 @@ static PHP_METHOD(Swow_Thannel, drain)
         RETURN_THROWS();
     }
 
-    length = cat_thannel_get_length(&s_thannel->thannel->thannel);
-    if (length == 0) {
-        RETURN_EMPTY_ARRAY();
-    }
+    {
+        swow_thannel_t *thannel = s_thannel->thannel;
 
-    items = (cat_thannel_item_t *) ecalloc(length, sizeof(*items));
-    count = cat_thannel_drain(&s_thannel->thannel->thannel, items, length);
+        swow_shared_object_addref(&thannel->object);
+        s_thannel->pending++;
+        length = cat_thannel_get_length(&thannel->thannel);
+        if (length == 0) {
+            s_thannel->pending--;
+            swow_shared_object_release(&thannel->object);
+            RETURN_EMPTY_ARRAY();
+        }
+
+        items = (cat_thannel_item_t *) ecalloc(length, sizeof(*items));
+        count = cat_thannel_drain(&thannel->thannel, items, length);
+        s_thannel->pending--;
+        swow_shared_object_release(&thannel->object);
+    }
 
     array_init(return_value);
     for (i = 0; i < count; i++) {
@@ -538,21 +587,45 @@ static PHP_METHOD(Swow_Thannel, drain)
 static PHP_METHOD(Swow_Thannel, getWakeCount)
 {
     swow_thannel_object_t *s_thannel = swow_thannel_get_from_object(Z_OBJ_P(ZEND_THIS));
+    swow_thannel_t *thannel;
+    uint64_t count;
 
     ZEND_PARSE_PARAMETERS_NONE();
 
-    RETURN_LONG(s_thannel->thannel != NULL ?
-                (zend_long) cat_thannel_get_wake_count(&s_thannel->thannel->thannel) : 0);
+    thannel = s_thannel->thannel;
+    if (thannel == NULL) {
+        RETURN_LONG(0);
+    }
+
+    swow_shared_object_addref(&thannel->object);
+    s_thannel->pending++;
+    count = cat_thannel_get_wake_count(&thannel->thannel);
+    s_thannel->pending--;
+    swow_shared_object_release(&thannel->object);
+
+    RETURN_LONG((zend_long) count);
 }
 
 static PHP_METHOD(Swow_Thannel, getParkCount)
 {
     swow_thannel_object_t *s_thannel = swow_thannel_get_from_object(Z_OBJ_P(ZEND_THIS));
+    swow_thannel_t *thannel;
+    uint64_t count;
 
     ZEND_PARSE_PARAMETERS_NONE();
 
-    RETURN_LONG(s_thannel->thannel != NULL ?
-                (zend_long) cat_thannel_get_park_count(&s_thannel->thannel->thannel) : 0);
+    thannel = s_thannel->thannel;
+    if (thannel == NULL) {
+        RETURN_LONG(0);
+    }
+
+    swow_shared_object_addref(&thannel->object);
+    s_thannel->pending++;
+    count = cat_thannel_get_park_count(&thannel->thannel);
+    s_thannel->pending--;
+    swow_shared_object_release(&thannel->object);
+
+    RETURN_LONG((zend_long) count);
 }
 
 static PHP_METHOD(Swow_Thannel, close)
@@ -566,15 +639,28 @@ static PHP_METHOD(Swow_Thannel, close)
         RETURN_THROWS();
     }
 
-    if (unlikely(!swow_thannel_close(s_thannel->thannel))) {
-        swow_throw_exception_with_last(swow_thannel_exception_ce);
-        RETURN_THROWS();
+    {
+        swow_thannel_t *thannel = s_thannel->thannel;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&thannel->object);
+        s_thannel->pending++;
+        ok = swow_thannel_close(thannel);
+        s_thannel->pending--;
+        swow_shared_object_release(&thannel->object);
+
+        if (unlikely(!ok)) {
+            swow_throw_exception_with_last(swow_thannel_exception_ce);
+            RETURN_THROWS();
+        }
     }
 }
 
 static PHP_METHOD(Swow_Thannel, isClosed)
 {
     swow_thannel_object_t *s_thannel = swow_thannel_get_from_object(Z_OBJ_P(ZEND_THIS));
+    swow_thannel_t *thannel;
+    cat_bool_t closed;
 
     ZEND_PARSE_PARAMETERS_NONE();
 
@@ -582,7 +668,14 @@ static PHP_METHOD(Swow_Thannel, isClosed)
         RETURN_FALSE;
     }
 
-    RETURN_BOOL(cat_thannel_is_closed(&s_thannel->thannel->thannel));
+    thannel = s_thannel->thannel;
+    swow_shared_object_addref(&thannel->object);
+    s_thannel->pending++;
+    closed = cat_thannel_is_closed(&thannel->thannel);
+    s_thannel->pending--;
+    swow_shared_object_release(&thannel->object);
+
+    RETURN_BOOL(closed);
 }
 
 static PHP_METHOD(Swow_Thannel, getCapacity)
@@ -601,6 +694,8 @@ static PHP_METHOD(Swow_Thannel, getCapacity)
 static PHP_METHOD(Swow_Thannel, getLength)
 {
     swow_thannel_object_t *s_thannel = swow_thannel_get_from_object(Z_OBJ_P(ZEND_THIS));
+    swow_thannel_t *thannel;
+    size_t length;
 
     ZEND_PARSE_PARAMETERS_NONE();
 
@@ -608,12 +703,21 @@ static PHP_METHOD(Swow_Thannel, getLength)
         RETURN_LONG(0);
     }
 
-    RETURN_LONG((zend_long) swow_thannel_get_length(s_thannel->thannel));
+    thannel = s_thannel->thannel;
+    swow_shared_object_addref(&thannel->object);
+    s_thannel->pending++;
+    length = swow_thannel_get_length(thannel);
+    s_thannel->pending--;
+    swow_shared_object_release(&thannel->object);
+
+    RETURN_LONG((zend_long) length);
 }
 
 static PHP_METHOD(Swow_Thannel, isEmpty)
 {
     swow_thannel_object_t *s_thannel = swow_thannel_get_from_object(Z_OBJ_P(ZEND_THIS));
+    swow_thannel_t *thannel;
+    cat_bool_t empty;
 
     ZEND_PARSE_PARAMETERS_NONE();
 
@@ -621,12 +725,21 @@ static PHP_METHOD(Swow_Thannel, isEmpty)
         RETURN_TRUE;
     }
 
-    RETURN_BOOL(cat_thannel_is_empty(&s_thannel->thannel->thannel));
+    thannel = s_thannel->thannel;
+    swow_shared_object_addref(&thannel->object);
+    s_thannel->pending++;
+    empty = cat_thannel_is_empty(&thannel->thannel);
+    s_thannel->pending--;
+    swow_shared_object_release(&thannel->object);
+
+    RETURN_BOOL(empty);
 }
 
 static PHP_METHOD(Swow_Thannel, isFull)
 {
     swow_thannel_object_t *s_thannel = swow_thannel_get_from_object(Z_OBJ_P(ZEND_THIS));
+    swow_thannel_t *thannel;
+    cat_bool_t full;
 
     ZEND_PARSE_PARAMETERS_NONE();
 
@@ -639,12 +752,21 @@ static PHP_METHOD(Swow_Thannel, isFull)
         RETURN_TRUE;
     }
 
-    RETURN_BOOL(cat_thannel_is_full(&s_thannel->thannel->thannel));
+    thannel = s_thannel->thannel;
+    swow_shared_object_addref(&thannel->object);
+    s_thannel->pending++;
+    full = cat_thannel_is_full(&thannel->thannel);
+    s_thannel->pending--;
+    swow_shared_object_release(&thannel->object);
+
+    RETURN_BOOL(full);
 }
 
 static PHP_METHOD(Swow_Thannel, willBlock)
 {
     swow_thannel_object_t *s_thannel = swow_thannel_get_from_object(Z_OBJ_P(ZEND_THIS));
+    swow_thannel_t *thannel;
+    cat_bool_t will_block;
 
     ZEND_PARSE_PARAMETERS_NONE();
 
@@ -652,8 +774,15 @@ static PHP_METHOD(Swow_Thannel, willBlock)
         RETURN_FALSE;
     }
 
-    RETURN_BOOL(cat_thannel_is_empty(&s_thannel->thannel->thannel) ||
-                cat_thannel_is_full(&s_thannel->thannel->thannel));
+    thannel = s_thannel->thannel;
+    swow_shared_object_addref(&thannel->object);
+    s_thannel->pending++;
+    will_block = cat_thannel_is_empty(&thannel->thannel) ||
+                 cat_thannel_is_full(&thannel->thannel);
+    s_thannel->pending--;
+    swow_shared_object_release(&thannel->object);
+
+    RETURN_BOOL(will_block);
 }
 
 static PHP_METHOD(Swow_Thannel, __serialize)
@@ -680,6 +809,12 @@ static PHP_METHOD(Swow_Thannel, __unserialize)
         Z_PARAM_ARRAY(z_data)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (unlikely(s_thannel->pending > 0)) {
+        zend_throw_exception(swow_thannel_exception_ce,
+                             "Cannot unserialize Thannel while an operation is in progress", 0);
+        RETURN_THROWS();
+    }
+
     if (unlikely(!swow_shared_object_unserialize(Z_ARRVAL_P(z_data), swow_thannel_type,
                                                  &object))) {
         swow_throw_exception_with_last(swow_thannel_exception_ce);
@@ -701,12 +836,22 @@ static PHP_METHOD(Swow_Thannel, __debugInfo)
     array_init(return_value);
 
     if (s_thannel->thannel != NULL) {
-        add_assoc_long(return_value, "capacity",
-                       (zend_long) swow_thannel_get_capacity(s_thannel->thannel));
-        add_assoc_long(return_value, "length",
-                       (zend_long) swow_thannel_get_length(s_thannel->thannel));
-        add_assoc_bool(return_value, "closed",
-                       cat_thannel_is_closed(&s_thannel->thannel->thannel));
+        swow_thannel_t *thannel = s_thannel->thannel;
+        size_t capacity;
+        size_t length;
+        cat_bool_t closed;
+
+        swow_shared_object_addref(&thannel->object);
+        s_thannel->pending++;
+        capacity = swow_thannel_get_capacity(thannel);
+        length = swow_thannel_get_length(thannel);
+        closed = cat_thannel_is_closed(&thannel->thannel);
+        s_thannel->pending--;
+        swow_shared_object_release(&thannel->object);
+
+        add_assoc_long(return_value, "capacity", (zend_long) capacity);
+        add_assoc_long(return_value, "length", (zend_long) length);
+        add_assoc_bool(return_value, "closed", closed);
     }
 }
 
