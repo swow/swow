@@ -504,8 +504,8 @@ EOF
 
     if test "$PHP_SWOW_ADDRESS_SANITIZER" = "yes"; then
       AX_CHECK_COMPILE_FLAG([-fsanitize=address], [
-        CFLAGS="$CFLAGS -fsanitize=address -DZEND_TRACK_ARENA_ALLOC"
-        CXXFLAGS="$CXXFLAGS -fsanitize=address -DZEND_TRACK_ARENA_ALLOC"
+        CFLAGS="$CFLAGS -fsanitize=address"
+        CXXFLAGS="$CXXFLAGS -fsanitize=address"
       ], [AC_MSG_ERROR([AddressSanitizer is not available])])
     fi
 
