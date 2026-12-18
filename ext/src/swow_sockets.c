@@ -88,6 +88,7 @@ SWOW_SOCKETS_ORIGINAL(socket_sendto);
 SWOW_SOCKETS_ORIGINAL(socket_recvmsg);
 SWOW_SOCKETS_ORIGINAL(socket_sendmsg);
 SWOW_SOCKETS_ORIGINAL(socket_select);
+SWOW_SOCKETS_ORIGINAL(socket_close);
 #undef SWOW_SOCKETS_ORIGINAL
 
 static zend_sockets_globals *swow_sockets_globals(void)
@@ -240,6 +241,10 @@ static ssize_t swow_sockets_recv(php_socket *sock, char *buffer, size_t length, 
             return received > 0 ? (ssize_t) received : -1;
         }
         int ready = swow_sockets_wait_timeout(sock, POLLIN, swow_sockets_remaining(timeout, start));
+        if (UNEXPECTED(sock->bsd_socket != fd)) {
+            errno = EBADF;
+            return received > 0 ? (ssize_t) received : -1;
+        }
         if (ready <= 0) {
             if (received > 0) {
                 return (ssize_t) received;
@@ -288,6 +293,10 @@ static ssize_t swow_sockets_send(php_socket *sock, const char *buffer, size_t le
             return sent > 0 ? (ssize_t) sent : -1;
         }
         int ready = swow_sockets_wait_timeout(sock, POLLOUT, swow_sockets_remaining(timeout, start));
+        if (UNEXPECTED(sock->bsd_socket != fd)) {
+            errno = EBADF;
+            return sent > 0 ? (ssize_t) sent : -1;
+        }
         if (ready <= 0) {
             if (sent > 0) {
                 return (ssize_t) sent;
@@ -328,14 +337,20 @@ static int swow_sockets_read_line(php_socket *sock, char *buffer, size_t maxlen)
             }
         }
         if (n < maxlen) {
+        _retry_recv:
             m = (int) recv(sock->bsd_socket, (void *) t, 1, nonblock ? 0 : MSG_DONTWAIT);
             if (m < 0 && !nonblock && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                php_socket_t fd = sock->bsd_socket;
                 if (swow_sockets_wait_timeout(sock, POLLIN, CAT_TIMEOUT_FOREVER) < 0) {
                     return -1;
                 }
-                /* errno is checked below whatever recv() returns, and the wait may leave one */
+                if (UNEXPECTED(sock->bsd_socket != fd)) {
+                    errno = EBADF;
+                    return -1;
+                }
+                /* Retry with MSG_DONTWAIT so spurious wakeups or competing readers never block the loop thread */
                 errno = 0;
-                m = (int) recv(sock->bsd_socket, (void *) t, 1, 0);
+                goto _retry_recv;
             }
         }
         if (errno != 0 && errno != ESPIPE && errno != EAGAIN) {
@@ -470,7 +485,9 @@ static PHP_FUNCTION(swow_socket_recv)
 
     recv_buf = zend_string_alloc(len, 0);
 
-    if ((retval = (int) swow_sockets_recv(php_sock, ZSTR_VAL(recv_buf), len, (int) flags)) < 1) {
+    retval = (int) swow_sockets_recv(php_sock, ZSTR_VAL(recv_buf), len, (int) flags);
+    int saved_errno = errno;
+    if (retval < 1) {
         zend_string_efree(recv_buf);
         ZEND_TRY_ASSIGN_REF_NULL(buf);
     } else {
@@ -478,9 +495,12 @@ static PHP_FUNCTION(swow_socket_recv)
         ZSTR_VAL(recv_buf)[ZSTR_LEN(recv_buf)] = '\0';
         ZEND_TRY_ASSIGN_REF_NEW_STR(buf, recv_buf);
     }
+    if (UNEXPECTED(EG(exception))) {
+        RETURN_THROWS();
+    }
 
     if (retval == -1) {
-        swow_sockets_error(php_sock, "Unable to read from socket", errno);
+        swow_sockets_error(php_sock, "Unable to read from socket", saved_errno);
         RETURN_FALSE;
     }
 
@@ -726,7 +746,13 @@ static PHP_FUNCTION(swow_socket_select)
             swow_original_socket_select(INTERNAL_FUNCTION_PARAM_PASSTHRU);
             return;
         }
-        timeout = (cat_timeout_t) (Z_LVAL_P(seconds) * 1000 + usec / 1000);
+        uint64_t sec_ms = (uint64_t) Z_LVAL_P(seconds);
+        uint64_t usec_ms = (uint64_t) usec / 1000;
+        if (sec_ms > ((uint64_t) INT64_MAX - usec_ms) / 1000) {
+            timeout = INT64_MAX;
+        } else {
+            timeout = (cat_timeout_t) (sec_ms * 1000 + usec_ms);
+        }
     } else if (Z_TYPE_P(seconds) != IS_NULL) {
         swow_original_socket_select(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
@@ -778,6 +804,16 @@ static PHP_FUNCTION(swow_socket_select)
     }
 }
 
+static PHP_FUNCTION(swow_socket_close)
+{
+    php_socket *sock = swow_sockets_from_args(execute_data);
+
+    if (sock != NULL) {
+        swow_stream_fd_closing(sock->bsd_socket);
+    }
+    swow_original_socket_close(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
 /* }}} */
 
 #endif /* SWOW_SOCKETS_HOOK */
@@ -812,6 +848,7 @@ zend_result swow_sockets_module_init(INIT_FUNC_ARGS)
     SWOW_SOCKETS_HOOK_EX(socket_accept);
     SWOW_SOCKETS_HOOK_EX(socket_connect);
     SWOW_SOCKETS_HOOK_EX(socket_select);
+    SWOW_SOCKETS_HOOK_EX(socket_close);
 #undef SWOW_SOCKETS_HOOK_EX
 #endif
 
