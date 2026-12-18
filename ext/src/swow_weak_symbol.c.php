@@ -29,12 +29,12 @@ declare(strict_types=1);
 #include <stddef.h>
 #include <stdbool.h>
 
+#include "php_version.h"
+#include "php.h"
+
 #ifdef __GNUC__
 #include <dlfcn.h>
 #endif
-
-#include "php_version.h"
-#include "php.h"
 
 #include "swow.h"
 <?php
@@ -117,6 +117,8 @@ weaks(<<<'C'
 
 #ifdef CAT_OS_WIN
 # define DL_FROM_HANDLE GetModuleHandleA("libpq.dll")
+#elif defined(RTLD_DEFAULT)
+# define DL_FROM_HANDLE RTLD_DEFAULT
 #else
 # define DL_FROM_HANDLE NULL
 #endif // CAT_OS_WIN
@@ -189,6 +191,8 @@ int	lo_unlink(void *conn, unsigned int lobjId);
 # else
 #  define DL_FROM_HANDLE GetModuleHandleA("php" str(PHP_VERSION_MAJOR) ".dll")
 # endif
+#elif defined(RTLD_DEFAULT)
+# define DL_FROM_HANDLE RTLD_DEFAULT
 #else
 # define DL_FROM_HANDLE NULL
 #endif
