@@ -169,6 +169,11 @@ static void swow_signal_wrap(int signo)
         uv_mutex_unlock(&swow_signal_lock);
         return;
     }
+    if ((current.sa_flags & SA_SIGINFO) && current.sa_sigaction == swow_signal_interrupt_handler) {
+        swow_signal_wrapped[signo] = true;
+        uv_mutex_unlock(&swow_signal_lock);
+        return;
+    }
     swow_signal_handlers[signo] = current;
 
     wrapper = current;
@@ -281,11 +286,12 @@ static PHP_FUNCTION(swow_pcntl_signal)
         return;
     }
 
+    void (*notify_handler)(int) = NULL;
+
+    uv_mutex_lock(&swow_signal_lock);
     if (has_previous && swow_signal_action_is_of_event_loop(&previous)) {
-        uv_mutex_lock(&swow_signal_lock);
         swow_signal_sigchld_event_loop_action = previous;
         swow_signal_sigchld_event_loop_handler = previous.sa_handler;
-        uv_mutex_unlock(&swow_signal_lock);
     }
 
     if (Z_TYPE_P(ZEND_CALL_ARG(execute_data, 2)) == IS_LONG) {
@@ -297,15 +303,21 @@ static PHP_FUNCTION(swow_pcntl_signal)
                 /* the default action and the handler of libuv both leave the children to
                  * the waits, so the waits of libuv can have the signal back */
                 (void) sigaction(SIGCHLD, &swow_signal_sigchld_event_loop_action, NULL);
-                swow_signal_sigchld_notify_event_loop(swow_signal_sigchld_event_loop_action.sa_handler);
+                notify_handler = swow_signal_sigchld_event_loop_action.sa_handler;
             }
             swow_signal_sigchld_event_loop_handler = NULL;
         }
+        uv_mutex_unlock(&swow_signal_lock);
     } else {
-        swow_signal_wrap(signo);
         if (signo == SIGCHLD) {
-            swow_signal_sigchld_notify_event_loop(swow_signal_sigchld_event_loop_handler);
+            notify_handler = swow_signal_sigchld_event_loop_handler;
         }
+        uv_mutex_unlock(&swow_signal_lock);
+        swow_signal_wrap(signo);
+    }
+
+    if (notify_handler != NULL) {
+        swow_signal_sigchld_notify_event_loop(notify_handler);
     }
 }
 
@@ -348,15 +360,6 @@ zend_result swow_signal_runtime_init(INIT_FUNC_ARGS)
         swow_signal_interrupt_arm();
     }
     uv_mutex_unlock(&swow_signal_lock);
-
-    if (original_pcntl_signal == (zif_handler) -1) {
-        zend_function *pcntl_signal_function =
-            (zend_function *) zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("pcntl_signal"));
-        if (pcntl_signal_function != NULL && pcntl_signal_function->type == ZEND_INTERNAL_FUNCTION) {
-            original_pcntl_signal = pcntl_signal_function->internal_function.handler;
-            pcntl_signal_function->internal_function.handler = PHP_FN(swow_pcntl_signal);
-        }
-    }
 
     return SUCCESS;
 }
@@ -480,6 +483,14 @@ zend_result swow_signal_module_init(INIT_FUNC_ARGS)
     /* one lock for every runtime of the process, created once in module init */
     if (uv_mutex_init(&swow_signal_lock) != 0) {
         return FAILURE;
+    }
+    {
+        zend_function *pcntl_signal_function =
+            (zend_function *) zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("pcntl_signal"));
+        if (pcntl_signal_function != NULL && pcntl_signal_function->type == ZEND_INTERNAL_FUNCTION) {
+            original_pcntl_signal = pcntl_signal_function->internal_function.handler;
+            pcntl_signal_function->internal_function.handler = PHP_FN(swow_pcntl_signal);
+        }
     }
 #endif
 
