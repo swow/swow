@@ -3908,7 +3908,10 @@ namespace Swow\Process
 {
     /**
      * POSIX: SIGINT
-     * Windows: CRT SIGINT, mapped to CTRL_C_EVENT by the process API
+     * Windows: CRT SIGINT; terminates the target process (uv_process_kill() in
+     * ChildProcess::kill(), TerminateProcess in Swow\Process\kill()) because
+     * GenerateConsoleCtrlEvent(CTRL_C_EVENT, pid) cannot target a process group.
+     * Use SIGBREAK for CTRL_BREAK_EVENT or sapi_windows_generate_ctrl_event() for raw console events.
      */
     const SIGINT = 2;
 
@@ -3942,8 +3945,10 @@ namespace Swow\Process
      * Send a signal to an arbitrary process.
      *
      * POSIX uses the signal number. Windows supports 0 (existence check),
-     * SIGKILL (TerminateProcess), SIGINT (CTRL_C_EVENT), and SIGBREAK
-     * (CTRL_BREAK_EVENT). SIGTERM is not supported on Windows.
+     * SIGKILL (TerminateProcess), SIGINT (TerminateProcess), and SIGBREAK
+     * (CTRL_BREAK_EVENT). SIGTERM is not supported on Windows. Because
+     * CTRL_C_EVENT has value 0, pass raw console events through
+     * sapi_windows_generate_ctrl_event() instead of kill().
      *
      * @param int $pid process id
      * @param int $signal platform signal value
@@ -3977,8 +3982,9 @@ namespace Swow\Process
         /**
          * Send a signal to the process.
          *
-         * Windows supports SIGINT, SIGBREAK, and SIGKILL. SIGTERM is not
-         * supported on Windows.
+         * Windows supports SIGINT (terminates the process and records SIGINT as
+         * term signal), SIGBREAK (CTRL_BREAK_EVENT), and SIGKILL (terminates the
+         * process). SIGTERM is not supported on Windows.
          *
          * @throws ProcessException when the signal cannot be sent
          */
@@ -4069,8 +4075,9 @@ namespace Swow\Process
         /**
          * Send a signal to the process.
          *
-         * Windows supports SIGINT, SIGBREAK, and SIGKILL. SIGTERM is not
-         * supported on Windows.
+         * Windows supports SIGINT (terminates the process and records SIGINT as
+         * term signal), SIGBREAK (CTRL_BREAK_EVENT), and SIGKILL (terminates the
+         * process). SIGTERM is not supported on Windows.
          *
          * @throws ProcessException when the signal cannot be sent
          */
