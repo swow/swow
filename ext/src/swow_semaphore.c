@@ -32,6 +32,7 @@ struct swow_semaphore_s {
 
 typedef struct swow_semaphore_object_s {
     swow_semaphore_t *semaphore;
+    uint32_t pending;
     zend_object std;
 } swow_semaphore_object_t;
 
@@ -67,6 +68,7 @@ static zend_object *swow_semaphore_create_object(zend_class_entry *ce)
         swow_object_alloc(swow_semaphore_object_t, ce, swow_semaphore_handlers);
 
     s_semaphore->semaphore = NULL;
+    s_semaphore->pending = 0;
 
     return &s_semaphore->std;
 }
@@ -78,6 +80,7 @@ static void swow_semaphore_free_object(zend_object *object)
     if (s_semaphore->semaphore != NULL) {
         swow_shared_object_release(&s_semaphore->semaphore->object);
         s_semaphore->semaphore = NULL;
+        s_semaphore->pending = 0;
     }
 
     zend_object_std_dtor(&s_semaphore->std);
@@ -214,15 +217,26 @@ static PHP_METHOD(Swow_Semaphore, acquire)
         RETURN_THROWS();
     }
 
-    if (!swow_semaphore_acquire(s_semaphore->semaphore, (cat_timeout_t) timeout)) {
-        cat_errno_t code = cat_get_last_error_code();
+    {
+        swow_semaphore_t *semaphore = s_semaphore->semaphore;
+        cat_bool_t ok;
 
-        if (code == CAT_ETIMEDOUT || code == CAT_EBUSY) {
-            RETURN_FALSE;
+        swow_shared_object_addref(&semaphore->object);
+        s_semaphore->pending++;
+        ok = swow_semaphore_acquire(semaphore, (cat_timeout_t) timeout);
+        s_semaphore->pending--;
+        swow_shared_object_release(&semaphore->object);
+
+        if (!ok) {
+            cat_errno_t code = cat_get_last_error_code();
+
+            if (code == CAT_ETIMEDOUT || code == CAT_EBUSY) {
+                RETURN_FALSE;
+            }
+
+            swow_throw_exception_with_last(swow_sync_exception_ce);
+            RETURN_THROWS();
         }
-
-        swow_throw_exception_with_last(swow_sync_exception_ce);
-        RETURN_THROWS();
     }
 
     RETURN_TRUE;
@@ -299,9 +313,20 @@ static PHP_METHOD(Swow_Semaphore, release)
         RETURN_THROWS();
     }
 
-    if (unlikely(!swow_semaphore_release_count(s_semaphore->semaphore, count))) {
-        zend_value_error("%s", cat_get_last_error_message());
-        RETURN_THROWS();
+    {
+        swow_semaphore_t *semaphore = s_semaphore->semaphore;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&semaphore->object);
+        s_semaphore->pending++;
+        ok = swow_semaphore_release_count(semaphore, count);
+        s_semaphore->pending--;
+        swow_shared_object_release(&semaphore->object);
+
+        if (unlikely(!ok)) {
+            zend_value_error("%s", cat_get_last_error_message());
+            RETURN_THROWS();
+        }
     }
 }
 
@@ -328,6 +353,12 @@ static PHP_METHOD(Swow_Semaphore, __unserialize)
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_ARRAY(z_data)
     ZEND_PARSE_PARAMETERS_END();
+
+    if (unlikely(s_semaphore->pending > 0)) {
+        zend_throw_exception(swow_sync_exception_ce,
+                             "Cannot unserialize Semaphore while an acquire is in progress", 0);
+        RETURN_THROWS();
+    }
 
     if (unlikely(!swow_shared_object_unserialize(Z_ARRVAL_P(z_data), swow_semaphore_type,
                                                  &object))) {

@@ -37,6 +37,7 @@ struct swow_thread_barrier_s {
 
 typedef struct swow_thread_barrier_object_s {
     swow_thread_barrier_t *barrier;
+    uint32_t pending;
     zend_object std;
 } swow_thread_barrier_object_t;
 
@@ -56,16 +57,19 @@ static cat_bool_t swow_thread_barrier_free(swow_shared_object_t *object)
 {
     swow_thread_barrier_t *barrier = (swow_thread_barrier_t *) object;
 
-    if (cat_thread_wait_is_parked(&barrier->cond.wait)) {
+    if (cat_thread_wait_is_parked(&barrier->cond.wait) ||
+        cat_thread_wait_is_parked(&barrier->mutex.wait) ||
+        cat_atomic_bool_load(&barrier->mutex.held) ||
+        barrier->waiting > 0) {
         php_error_docref(NULL, E_WARNING, "ThreadBarrier is waited on and was not destroyed");
         return cat_false;
     }
 
-    cat_cond_destroy(&barrier->cond);
     if (!cat_mutex_destroy(&barrier->mutex)) {
         php_error_docref(NULL, E_WARNING, "ThreadBarrier is still locked and was not destroyed");
         return cat_false;
     }
+    cat_cond_destroy(&barrier->cond);
 
     return cat_true;
 }
@@ -76,6 +80,7 @@ static zend_object *swow_thread_barrier_create_object(zend_class_entry *ce)
         swow_object_alloc(swow_thread_barrier_object_t, ce, swow_thread_barrier_handlers);
 
     barrier->barrier = NULL;
+    barrier->pending = 0;
 
     return &barrier->std;
 }
@@ -87,6 +92,7 @@ static void swow_thread_barrier_free_object(zend_object *object)
     if (barrier->barrier != NULL) {
         swow_shared_object_release(&barrier->barrier->object);
         barrier->barrier = NULL;
+        barrier->pending = 0;
     }
 
     zend_object_std_dtor(&barrier->std);
@@ -189,7 +195,7 @@ SWOW_API uint32_t swow_thread_barrier_get_waiting(const swow_thread_barrier_t *b
 {
     uint32_t waiting;
 
-    if (!cat_mutex_lock((cat_mutex_t *) &barrier->mutex, 0)) {
+    if (!cat_mutex_lock((cat_mutex_t *) &barrier->mutex, CAT_TIMEOUT_FOREVER)) {
         return 0;
     }
 
@@ -284,14 +290,25 @@ static PHP_METHOD(Swow_Sync_ThreadBarrier, wait)
         RETURN_THROWS();
     }
 
-    if (!swow_thread_barrier_wait(barrier->barrier, (cat_timeout_t) timeout)) {
-        cat_errno_t code = cat_get_last_error_code();
+    {
+        swow_thread_barrier_t *shared = barrier->barrier;
+        cat_bool_t ok;
 
-        if (code == CAT_ETIMEDOUT || code == CAT_EBUSY) {
-            RETURN_FALSE;
+        swow_shared_object_addref(&shared->object);
+        barrier->pending++;
+        ok = swow_thread_barrier_wait(shared, (cat_timeout_t) timeout);
+        barrier->pending--;
+        swow_shared_object_release(&shared->object);
+
+        if (!ok) {
+            cat_errno_t code = cat_get_last_error_code();
+
+            if (code == CAT_ETIMEDOUT || code == CAT_EBUSY) {
+                RETURN_FALSE;
+            }
+            swow_throw_exception_with_last(swow_sync_exception_ce);
+            RETURN_THROWS();
         }
-        swow_throw_exception_with_last(swow_sync_exception_ce);
-        RETURN_THROWS();
     }
 
     RETURN_TRUE;
@@ -349,6 +366,12 @@ static PHP_METHOD(Swow_Sync_ThreadBarrier, __unserialize)
         Z_PARAM_ARRAY(data)
     ZEND_PARSE_PARAMETERS_END();
 
+    if (unlikely(barrier->pending > 0)) {
+        zend_throw_exception(swow_sync_exception_ce,
+                             "Cannot unserialize ThreadBarrier while a wait is in progress", 0);
+        RETURN_THROWS();
+    }
+
     if (unlikely(!swow_shared_object_unserialize(Z_ARRVAL_P(data), swow_thread_barrier_type,
                                                  &object))) {
         swow_throw_exception_with_last(swow_sync_exception_ce);
@@ -377,9 +400,18 @@ static PHP_METHOD(Swow_Sync_ThreadBarrier, __debugInfo)
 
     array_init(return_value);
     if (barrier->barrier != NULL) {
-        add_assoc_long(return_value, "count", barrier->barrier->count);
-        add_assoc_long(return_value, "waiting", barrier->barrier->waiting);
-        add_assoc_long(return_value, "generation", (zend_long) barrier->barrier->generation);
+        swow_thread_barrier_t *shared = barrier->barrier;
+        uint32_t waiting = 0;
+        uint64_t generation = 0;
+
+        if (cat_mutex_lock(&shared->mutex, CAT_TIMEOUT_FOREVER)) {
+            waiting = shared->waiting;
+            generation = shared->generation;
+            (void) cat_mutex_unlock(&shared->mutex);
+        }
+        add_assoc_long(return_value, "count", shared->count);
+        add_assoc_long(return_value, "waiting", waiting);
+        add_assoc_long(return_value, "generation", (zend_long) generation);
     }
 }
 

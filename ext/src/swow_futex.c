@@ -55,6 +55,7 @@ struct swow_futex_s {
 
 typedef struct swow_futex_object_s {
     swow_futex_t *futex;
+    uint32_t pending;
     zend_object std;
 } swow_futex_object_t;
 
@@ -84,6 +85,7 @@ static zend_object *swow_futex_create_object(zend_class_entry *ce)
     swow_futex_object_t *futex = swow_object_alloc(swow_futex_object_t, ce, swow_futex_handlers);
 
     futex->futex = NULL;
+    futex->pending = 0;
 
     return &futex->std;
 }
@@ -95,6 +97,7 @@ static void swow_futex_free_object(zend_object *object)
     if (futex->futex != NULL) {
         swow_shared_object_release(&futex->futex->object);
         futex->futex = NULL;
+        futex->pending = 0;
     }
 
     zend_object_std_dtor(&futex->std);
@@ -556,14 +559,25 @@ static PHP_METHOD(Swow_Futex, wait)
         RETURN_THROWS();
     }
 
-    if (!swow_futex_wait(object->futex, (int32_t) expected, timeout)) {
-        cat_errno_t code = cat_get_last_error_code();
+    {
+        swow_futex_t *futex = object->futex;
+        cat_bool_t ok;
 
-        if (code == CAT_EAGAIN || code == CAT_ETIMEDOUT) {
-            RETURN_FALSE;
+        swow_shared_object_addref(&futex->object);
+        object->pending++;
+        ok = swow_futex_wait(futex, (int32_t) expected, timeout);
+        object->pending--;
+        swow_shared_object_release(&futex->object);
+
+        if (!ok) {
+            cat_errno_t code = cat_get_last_error_code();
+
+            if (code == CAT_EAGAIN || code == CAT_ETIMEDOUT) {
+                RETURN_FALSE;
+            }
+            swow_throw_exception_with_last(swow_sync_exception_ce);
+            RETURN_THROWS();
         }
-        swow_throw_exception_with_last(swow_sync_exception_ce);
-        RETURN_THROWS();
     }
 
     RETURN_TRUE;
@@ -636,6 +650,12 @@ static PHP_METHOD(Swow_Futex, __unserialize)
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_ARRAY(data)
     ZEND_PARSE_PARAMETERS_END();
+
+    if (unlikely(object->pending > 0)) {
+        zend_throw_exception(swow_sync_exception_ce,
+                             "Cannot unserialize Futex while a wait is in progress", 0);
+        RETURN_THROWS();
+    }
 
     z_name = zend_hash_str_find(Z_ARRVAL_P(data), ZEND_STRL("name"));
     if (z_name != NULL) {

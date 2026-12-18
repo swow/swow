@@ -33,6 +33,7 @@ struct swow_mutex_s {
 
 typedef struct swow_mutex_object_s {
     swow_mutex_t *mutex;
+    uint32_t pending;
     zend_object std;
 } swow_mutex_object_t;
 
@@ -52,7 +53,7 @@ static cat_bool_t swow_mutex_free(swow_shared_object_t *object)
 {
     swow_mutex_t *mutex = (swow_mutex_t *) object;
 
-    if (!cat_mutex_destroy(&mutex->mutex)) {
+    if (cat_thread_wait_is_parked(&mutex->mutex.wait) || !cat_mutex_destroy(&mutex->mutex)) {
         php_error_docref(NULL, E_WARNING, "Mutex is still locked and was not destroyed");
         return cat_false;
     }
@@ -65,6 +66,7 @@ static zend_object *swow_mutex_create_object(zend_class_entry *ce)
     swow_mutex_object_t *s_mutex = swow_object_alloc(swow_mutex_object_t, ce, swow_mutex_handlers);
 
     s_mutex->mutex = NULL;
+    s_mutex->pending = 0;
 
     return &s_mutex->std;
 }
@@ -76,6 +78,7 @@ static void swow_mutex_free_object(zend_object *object)
     if (s_mutex->mutex != NULL) {
         swow_shared_object_release(&s_mutex->mutex->object);
         s_mutex->mutex = NULL;
+        s_mutex->pending = 0;
     }
 
     zend_object_std_dtor(&s_mutex->std);
@@ -200,15 +203,26 @@ static PHP_METHOD(Swow_Mutex, lock)
         RETURN_THROWS();
     }
 
-    if (!swow_mutex_lock(s_mutex->mutex, (cat_timeout_t) timeout)) {
-        cat_errno_t code = cat_get_last_error_code();
+    {
+        swow_mutex_t *mutex = s_mutex->mutex;
+        cat_bool_t ok;
 
-        if (code == CAT_ETIMEDOUT || code == CAT_EBUSY) {
-            RETURN_FALSE;
+        swow_shared_object_addref(&mutex->object);
+        s_mutex->pending++;
+        ok = swow_mutex_lock(mutex, (cat_timeout_t) timeout);
+        s_mutex->pending--;
+        swow_shared_object_release(&mutex->object);
+
+        if (!ok) {
+            cat_errno_t code = cat_get_last_error_code();
+
+            if (code == CAT_ETIMEDOUT || code == CAT_EBUSY) {
+                RETURN_FALSE;
+            }
+
+            swow_throw_exception_with_last(swow_sync_exception_ce);
+            RETURN_THROWS();
         }
-
-        swow_throw_exception_with_last(swow_sync_exception_ce);
-        RETURN_THROWS();
     }
 
     RETURN_TRUE;
@@ -225,9 +239,20 @@ static PHP_METHOD(Swow_Mutex, unlock)
         RETURN_THROWS();
     }
 
-    if (unlikely(!swow_mutex_unlock(s_mutex->mutex))) {
-        swow_throw_exception_with_last(swow_sync_exception_ce);
-        RETURN_THROWS();
+    {
+        swow_mutex_t *mutex = s_mutex->mutex;
+        cat_bool_t ok;
+
+        swow_shared_object_addref(&mutex->object);
+        s_mutex->pending++;
+        ok = swow_mutex_unlock(mutex);
+        s_mutex->pending--;
+        swow_shared_object_release(&mutex->object);
+
+        if (unlikely(!ok)) {
+            swow_throw_exception_with_last(swow_sync_exception_ce);
+            RETURN_THROWS();
+        }
     }
 }
 
@@ -254,6 +279,12 @@ static PHP_METHOD(Swow_Mutex, __unserialize)
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_ARRAY(z_data)
     ZEND_PARSE_PARAMETERS_END();
+
+    if (unlikely(s_mutex->pending > 0)) {
+        zend_throw_exception(swow_sync_exception_ce,
+                             "Cannot unserialize Mutex while a lock is in progress", 0);
+        RETURN_THROWS();
+    }
 
     if (unlikely(!swow_shared_object_unserialize(Z_ARRVAL_P(z_data), swow_mutex_type,
                                                  &object))) {
