@@ -2023,7 +2023,7 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
                     php_error_docref(NULL, E_WARNING, "CURLPROTO_FILE cannot be activated when an open_basedir is set");
                     return FAILURE;
             }
-            error = curl_easy_setopt(ch->cp, option, lval);
+            error = curl_easy_setopt(ch->cp, option, (long) lval);
             break;
         case CURLOPT_SAFE_UPLOAD:
             if (!zend_is_true(zvalue)) {
@@ -2378,7 +2378,7 @@ static zend_result _php_curl_setopt(php_curl *ch, zend_long option, zval *zvalue
                 return FAILURE;
             }
 # endif
-            error = curl_easy_setopt(ch->cp, option, lval);
+            error = curl_easy_setopt(ch->cp, option, (long) lval);
             break;
 #endif
 
