@@ -57,6 +57,7 @@ struct swow_shared_buffer_s {
 
 typedef struct swow_shared_buffer_object_s {
     swow_shared_buffer_t *buffer;
+    uint32_t writing;
     zend_object std;
 } swow_shared_buffer_object_t;
 
@@ -128,6 +129,7 @@ static zend_object *swow_shared_buffer_create_object(zend_class_entry *ce)
         swow_object_alloc(swow_shared_buffer_object_t, ce, swow_shared_buffer_handlers);
 
     buffer->buffer = NULL;
+    buffer->writing = 0;
 
     return &buffer->std;
 }
@@ -139,6 +141,7 @@ static void swow_shared_buffer_free_object(zend_object *object)
     if (buffer->buffer != NULL) {
         swow_shared_object_release(&buffer->buffer->object);
         buffer->buffer = NULL;
+        buffer->writing = 0;
     }
 
     zend_object_std_dtor(&buffer->std);
@@ -535,8 +538,11 @@ static cat_bool_t swow_shared_buffer_check_range(
 static cat_bool_t swow_shared_buffer_check_count(
     swow_shared_buffer_t *buffer, zend_long offset, zend_long count, size_t width)
 {
+    /* the view builds an array sized by count, and a count above the largest
+     * hash size would be truncated before the fill loop */
     if (unlikely(offset < 0 || (size_t) offset > buffer->size ||
-                 count < 0 || (size_t) count > SIZE_MAX / width ||
+                 count < 0 || count > (zend_long) HT_MAX_SIZE ||
+                 (size_t) count > SIZE_MAX / width ||
                  (size_t) count > (buffer->size - (size_t) offset) / width)) {
         zend_value_error("The offset and length are outside the shared buffer");
         return cat_false;
@@ -710,23 +716,38 @@ static cat_bool_t swow_shared_buffer_write_ints(
         max = width == 8 ? (uint64_t) ZEND_LONG_MAX : ((uint64_t) 1 << (width * 8)) - 1;
     }
 
+    zend_long index = 0;
+    HashTable *ht = Z_ARRVAL_P(values);
+
     address = (char *) buffer->data + offset;
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(values), value) {
+    GC_TRY_ADDREF(ht);
+    ZEND_HASH_FOREACH_VAL(ht, value) {
+        if (unlikely(index >= count)) {
+            break;
+        }
         zend_long number = zval_get_long(value);
+        if (UNEXPECTED(EG(exception) != NULL)) {
+            zend_array_release(ht);
+            return cat_false;
+        }
 
         if (is_signed) {
             if (width < 8 && (number < min || number > (zend_long) max)) {
+                zend_array_release(ht);
                 zend_value_error("An integer does not fit the requested width");
                 return cat_false;
             }
         } else if (number < 0 || (uint64_t) number > max) {
+            zend_array_release(ht);
             zend_value_error("An integer does not fit the requested width");
             return cat_false;
         }
 
         swow_shared_buffer_store_value(address, (uint64_t) number, width, big_endian);
         address += width;
+        index++;
     } ZEND_HASH_FOREACH_END();
+    zend_array_release(ht);
 
     return cat_true;
 }
@@ -1091,17 +1112,33 @@ static PHP_METHOD(Swow_SharedBuffer, writeF32)
     }
 
     length = (zend_long) zend_hash_num_elements(Z_ARRVAL_P(values));
-    if (unlikely(length > ZEND_LONG_MAX / 4 ||
-                 !swow_shared_buffer_check_range(object->buffer, offset, length * 4))) {
+    if (unlikely(!swow_shared_buffer_check_count(object->buffer, offset, length, sizeof(float)))) {
         RETURN_THROWS();
     }
 
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(values), value) {
-        swow_shared_buffer_store_f32(
-            (char *) object->buffer->data + offset + index * 4,
-            zval_get_double(value), big_endian);
-        index++;
-    } ZEND_HASH_FOREACH_END();
+    {
+        swow_shared_buffer_t *buffer = object->buffer;
+        HashTable *ht = Z_ARRVAL_P(values);
+        swow_shared_buffer_addref(buffer);
+        object->writing++;
+        GC_TRY_ADDREF(ht);
+        ZEND_HASH_FOREACH_VAL(ht, value) {
+            if (unlikely(index >= length)) {
+                break;
+            }
+            double number = zval_get_double(value);
+            if (UNEXPECTED(EG(exception) != NULL)) {
+                break;
+            }
+            swow_shared_buffer_store_f32(
+                (char *) buffer->data + offset + index * 4,
+                number, big_endian);
+            index++;
+        } ZEND_HASH_FOREACH_END();
+        zend_array_release(ht);
+        object->writing--;
+        swow_shared_buffer_release(buffer);
+    }
 }
 
 static PHP_METHOD(Swow_SharedBuffer, viewF32)
@@ -1128,8 +1165,7 @@ static PHP_METHOD(Swow_SharedBuffer, viewF32)
     if (unlikely(!swow_shared_buffer_parse_endian(endian, &big_endian))) {
         RETURN_THROWS();
     }
-    if (unlikely(length > ZEND_LONG_MAX / 4 ||
-                 !swow_shared_buffer_check_range(object->buffer, offset, length * 4))) {
+    if (unlikely(!swow_shared_buffer_check_count(object->buffer, offset, length, sizeof(float)))) {
         RETURN_THROWS();
     }
 
@@ -1176,12 +1212,29 @@ static PHP_METHOD(Swow_SharedBuffer, writeF64)
         RETURN_THROWS();
     }
 
-    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(values), value) {
-        swow_shared_buffer_store_f64(
-            (char *) object->buffer->data + offset + index * (zend_long) sizeof(double),
-            zval_get_double(value), big_endian);
-        index++;
-    } ZEND_HASH_FOREACH_END();
+    {
+        swow_shared_buffer_t *buffer = object->buffer;
+        HashTable *ht = Z_ARRVAL_P(values);
+        swow_shared_buffer_addref(buffer);
+        object->writing++;
+        GC_TRY_ADDREF(ht);
+        ZEND_HASH_FOREACH_VAL(ht, value) {
+            if (unlikely(index >= count)) {
+                break;
+            }
+            double number = zval_get_double(value);
+            if (UNEXPECTED(EG(exception) != NULL)) {
+                break;
+            }
+            swow_shared_buffer_store_f64(
+                (char *) buffer->data + offset + index * (zend_long) sizeof(double),
+                number, big_endian);
+            index++;
+        } ZEND_HASH_FOREACH_END();
+        zend_array_release(ht);
+        object->writing--;
+        swow_shared_buffer_release(buffer);
+    }
 }
 
 static PHP_METHOD(Swow_SharedBuffer, viewF64)
@@ -1245,9 +1298,17 @@ static PHP_METHOD(Swow_SharedBuffer, write##name) \
     if (unlikely(!swow_shared_buffer_parse_endian(endian, &big_endian))) { \
         RETURN_THROWS(); \
     } \
-    if (unlikely(!swow_shared_buffer_write_ints( \
-                     object->buffer, offset, values, width, is_signed, big_endian))) { \
-        RETURN_THROWS(); \
+    { \
+        swow_shared_buffer_t *buffer = object->buffer; \
+        cat_bool_t ok; \
+        swow_shared_buffer_addref(buffer); \
+        object->writing++; \
+        ok = swow_shared_buffer_write_ints(buffer, offset, values, width, is_signed, big_endian); \
+        object->writing--; \
+        swow_shared_buffer_release(buffer); \
+        if (unlikely(!ok)) { \
+            RETURN_THROWS(); \
+        } \
     } \
 } \
 static PHP_METHOD(Swow_SharedBuffer, view##name) \
@@ -1408,6 +1469,12 @@ static PHP_METHOD(Swow_SharedBuffer, __unserialize)
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_ARRAY(data)
     ZEND_PARSE_PARAMETERS_END();
+
+    if (unlikely(object->writing > 0)) {
+        zend_throw_exception(swow_sync_exception_ce,
+                             "Cannot unserialize SharedBuffer while a write is in progress", 0);
+        RETURN_THROWS();
+    }
 
     z_name = zend_hash_str_find(Z_ARRVAL_P(data), ZEND_STRL("name"));
     if (z_name != NULL) {
