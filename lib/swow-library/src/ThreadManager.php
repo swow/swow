@@ -61,6 +61,8 @@ final class ThreadManager implements ThreadManagerInterface
 
     private bool $running = false;
 
+    private bool $stopping = false;
+
     private bool $reloading = false;
 
     /** @var Closure(int, int, int): void|null */
@@ -162,49 +164,57 @@ final class ThreadManager implements ThreadManagerInterface
 
     public function stop(): void
     {
-        $this->running = false;
-        /* the workers that are starting right now become known, see $creating */
-        $this->creating->wait();
+        if ($this->stopping) {
+            return;
+        }
+        $this->stopping = true;
+        try {
+            $this->running = false;
+            /* the workers that are starting right now become known, see $creating */
+            $this->creating->wait();
 
-        foreach ($this->workers as $thread) {
-            if ($thread->isRunning()) {
-                try {
-                    $thread->kill();
-                } catch (ThreadException) {
-                    /* The thread may exit between isRunning() and kill(). */
+            foreach ($this->workers as $thread) {
+                if ($thread->isRunning()) {
+                    try {
+                        $thread->kill();
+                    } catch (ThreadException) {
+                        /* The thread may exit between isRunning() and kill(). */
+                    }
                 }
             }
-        }
 
-        foreach ($this->workers as $thread) {
-            try {
-                $thread->wait($this->maxWaitTime * 1000);
-            } catch (Throwable) {
-                /*
-                 * The watcher of the worker may hold the wait already, and only
-                 * one caller may wait for a thread. The watcher then takes the
-                 * exit and reports it.
-                 */
+            foreach ($this->workers as $thread) {
                 try {
-                    $thread->detach();
+                    $thread->wait($this->maxWaitTime * 1000);
                 } catch (Throwable) {
-                    /* ignore */
+                    /*
+                     * The watcher of the worker may hold the wait already, and only
+                     * one caller may wait for a thread. The watcher then takes the
+                     * exit and reports it.
+                     */
+                    try {
+                        $thread->detach();
+                    } catch (Throwable) {
+                        /* ignore */
+                    }
                 }
             }
-        }
 
-        $this->workers = [];
-        $this->restartCounts = [];
+            $this->workers = [];
+            $this->restartCounts = [];
 
-        $current = Coroutine::getCurrent();
-        foreach ([$this->termCoroutine, $this->intCoroutine, $this->reloadCoroutine] as $coroutine) {
-            if ($coroutine !== null && $coroutine !== $current && $coroutine->isAvailable()) {
-                $coroutine->kill();
+            $current = Coroutine::getCurrent();
+            foreach ([$this->termCoroutine, $this->intCoroutine, $this->reloadCoroutine] as $coroutine) {
+                if ($coroutine !== null && $coroutine !== $current && $coroutine->isAvailable()) {
+                    $coroutine->kill();
+                }
             }
+            $this->termCoroutine = null;
+            $this->intCoroutine = null;
+            $this->reloadCoroutine = null;
+        } finally {
+            $this->stopping = false;
         }
-        $this->termCoroutine = null;
-        $this->intCoroutine = null;
-        $this->reloadCoroutine = null;
     }
 
     public function reload(): void

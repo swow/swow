@@ -33,6 +33,9 @@
 
 #include "ext/standard/php_var.h"
 #include "php_variables.h"
+#ifdef ZEND_SIGNALS
+# include "zend_signal.h"
+#endif
 
 #ifdef ZTS
 
@@ -65,6 +68,16 @@ typedef struct swow_thread_run_s {
     zend_swow_globals *globals;
 } swow_thread_run_t;
 
+typedef enum swow_thread_status_e {
+    SWOW_THREAD_STATUS_NONE = 0,
+    SWOW_THREAD_STATUS_STARTING = 1 << 0,
+    SWOW_THREAD_STATUS_STARTED = 1 << 1,
+    SWOW_THREAD_STATUS_WAITED = 1 << 2,
+    SWOW_THREAD_STATUS_FAILED = 1 << 3,
+    SWOW_THREAD_STATUS_DETACHED = 1 << 4,
+    SWOW_THREAD_STATUS_KILLED = 1 << 5,
+} swow_thread_status_t;
+
 struct swow_thread_s {
     zval callable;
     zval args;
@@ -72,11 +85,7 @@ struct swow_thread_s {
     swow_thread_run_t *run;
     cat_thread_t *thread;
     zend_long id;
-    cat_bool_t started;
-    cat_bool_t waited;
-    cat_bool_t failed;
-    cat_bool_t detached;
-    cat_bool_t killed;
+    uint32_t status;
     zend_object std;
 };
 
@@ -280,7 +289,13 @@ static cat_bool_t swow_thread_serialize(zval *zv, const char **data, size_t *len
     php_serialize_data_t var_hash;
 
     PHP_VAR_SERIALIZE_INIT(var_hash);
-    php_var_serialize(&buf, zv, &var_hash);
+    zend_try {
+        php_var_serialize(&buf, zv, &var_hash);
+    } zend_catch {
+        PHP_VAR_SERIALIZE_DESTROY(var_hash);
+        smart_str_free(&buf);
+        zend_bailout();
+    } zend_end_try();
     PHP_VAR_SERIALIZE_DESTROY(var_hash);
 
     if (EG(exception) != NULL || buf.s == NULL) {
@@ -305,48 +320,139 @@ static cat_bool_t swow_thread_unserialize(const char *data, size_t len, zval *zv
 {
     php_unserialize_data_t var_hash;
     const unsigned char *p = (const unsigned char *) data;
-    cat_bool_t ret;
+    volatile cat_bool_t ret = cat_false;
 
     PHP_VAR_UNSERIALIZE_INIT(var_hash);
-    ret = php_var_unserialize(zv, &p, p + len, &var_hash);
+    zend_try {
+        ret = php_var_unserialize(zv, &p, p + len, &var_hash);
+    } zend_catch {
+        PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
+        zend_bailout();
+    } zend_end_try();
     PHP_VAR_UNSERIALIZE_DESTROY(var_hash);
 
     return ret;
+}
+
+static void swow_thread_zval_ptr_dtor_guarded(zval *zv)
+{
+    zend_function dummy_func;
+    zend_execute_data dummy_frame;
+    bool pushed_dummy_frame;
+    zval copy;
+
+    if (Z_TYPE_P(zv) == IS_UNDEF) {
+        return;
+    }
+    ZVAL_COPY_VALUE(&copy, zv);
+    ZVAL_UNDEF(zv);
+    pushed_dummy_frame = EG(current_execute_data) == NULL;
+    if (pushed_dummy_frame) {
+        memset(&dummy_func, 0, sizeof(dummy_func));
+        dummy_func.type = ZEND_INTERNAL_FUNCTION;
+        memset(&dummy_frame, 0, sizeof(dummy_frame));
+        dummy_frame.func = &dummy_func;
+        EG(current_execute_data) = &dummy_frame;
+    }
+    zend_first_try {
+        zval_ptr_dtor(&copy);
+    } zend_end_try();
+    if (pushed_dummy_frame) {
+        EG(current_execute_data) = NULL;
+        EG(opline_before_exception) = NULL;
+    }
+}
+
+static void swow_thread_clear_exception_guarded(void)
+{
+    while (EG(exception) != NULL) {
+        zval exception;
+
+        ZVAL_OBJ(&exception, EG(exception));
+        EG(exception) = NULL;
+        if (EG(current_execute_data) != NULL) {
+            EG(current_execute_data)->opline = EG(opline_before_exception);
+        }
+        EG(opline_before_exception) = NULL;
+        swow_thread_zval_ptr_dtor_guarded(&exception);
+    }
 }
 
 /* A serialization failure leaves EG(exception) set, and php_request_shutdown()
  * would turn that into a fatal error that ends the whole process */
 static void swow_thread_run_set_serialize_failure(swow_thread_run_t *run)
 {
-    if (EG(exception) != NULL) {
-        zend_clear_exception();
-    }
+    swow_thread_clear_exception_guarded();
     cat_atomic_bool_store(&run->result_invalid, cat_true);
     cat_atomic_int32_store(&run->exit_status, 255);
 }
 
 /*
  * The thread entry runs without a user frame, so zend_throw_exception() reports
- * an exception as uncaught and ends the process with a fatal error. Keep a
- * bailout guard around the serialization, which reports such a throw.
+ * an exception as uncaught and ends the process with a fatal error. Install a
+ * temporary internal frame and bailout guard around top-level serialization
  */
 static cat_bool_t swow_thread_serialize_guarded(zval *zv, const char **data, size_t *len)
 {
+    zend_function dummy_func;
+    zend_execute_data dummy_frame;
+    bool pushed_dummy_frame = EG(current_execute_data) == NULL;
     volatile cat_bool_t serialized = cat_false;
+
+    if (pushed_dummy_frame) {
+        memset(&dummy_func, 0, sizeof(dummy_func));
+        dummy_func.type = ZEND_INTERNAL_FUNCTION;
+        memset(&dummy_frame, 0, sizeof(dummy_frame));
+        dummy_frame.func = &dummy_func;
+        EG(current_execute_data) = &dummy_frame;
+    }
 
     zend_first_try {
         serialized = swow_thread_serialize(zv, data, len);
     } zend_end_try();
 
+    if (pushed_dummy_frame) {
+        EG(current_execute_data) = NULL;
+        EG(opline_before_exception) = NULL;
+    }
+
     if (unlikely(!serialized)) {
-        if (EG(exception) != NULL) {
-            zend_clear_exception();
-        }
+        swow_thread_clear_exception_guarded();
         *data = NULL;
         *len = 0;
     }
 
     return serialized;
+}
+
+static cat_bool_t swow_thread_unserialize_guarded(const char *data, size_t len, zval *zv, cat_bool_t *bailed_out)
+{
+    zend_function dummy_func;
+    zend_execute_data dummy_frame;
+    bool pushed_dummy_frame = EG(current_execute_data) == NULL;
+    volatile cat_bool_t unserialized = cat_false;
+    volatile cat_bool_t completed = cat_false;
+
+    if (pushed_dummy_frame) {
+        memset(&dummy_func, 0, sizeof(dummy_func));
+        dummy_func.type = ZEND_INTERNAL_FUNCTION;
+        memset(&dummy_frame, 0, sizeof(dummy_frame));
+        dummy_frame.func = &dummy_func;
+        EG(current_execute_data) = &dummy_frame;
+    }
+
+    zend_first_try {
+        unserialized = swow_thread_unserialize(data, len, zv);
+        completed = cat_true;
+    } zend_end_try();
+
+    if (pushed_dummy_frame) {
+        EG(current_execute_data) = NULL;
+        EG(opline_before_exception) = NULL;
+    }
+
+    *bailed_out = !completed;
+    return completed && unserialized && EG(exception) == NULL;
 }
 
 /* Report the exception that ended the code to the waiting parent */
@@ -363,12 +469,13 @@ static void swow_thread_run_set_exception(swow_thread_run_t *run)
 
     if (unlikely(!swow_thread_serialize_guarded(&exception, &run->exception,
                                                 &run->exception_len))) {
-        zval_ptr_dtor(&exception);
+        swow_thread_zval_ptr_dtor_guarded(&exception);
         swow_thread_run_set_serialize_failure(run);
         return;
     }
 
-    zval_ptr_dtor(&exception);
+    swow_thread_zval_ptr_dtor_guarded(&exception);
+    swow_thread_clear_exception_guarded();
     cat_atomic_int32_store(&run->exit_status, 255);
 }
 
@@ -378,7 +485,7 @@ static void swow_thread_run_take_end(zend_object *exception, swow_thread_run_t *
 {
     if (exception != NULL) {
         if (zend_is_unwind_exit(exception) || zend_is_graceful_exit(exception)) {
-            zend_clear_exception();
+            swow_thread_clear_exception_guarded();
         } else {
             swow_thread_run_set_exception(run);
             return;
@@ -448,25 +555,36 @@ static void swow_thread_run_callable(swow_thread_run_t *run)
         return;
     }
 
-    if (unlikely(!swow_thread_unserialize(run->callable, run->callable_len, &callable))) {
+    cat_bool_t bailed_out = cat_false;
+
+    if (unlikely(!swow_thread_unserialize_guarded(run->callable, run->callable_len, &callable, &bailed_out))) {
+        if (bailed_out || EG(exception) != NULL) {
+            swow_thread_run_take_end(EG(exception), run);
+        } else {
+            swow_thread_run_set_serialize_failure(run);
+        }
+        swow_thread_zval_ptr_dtor_guarded(&callable);
+        swow_thread_clear_exception_guarded();
         return;
     }
 
-    if (unlikely(!swow_thread_unserialize(run->args, run->args_len, &args) ||
+    if (unlikely(!swow_thread_unserialize_guarded(run->args, run->args_len, &args, &bailed_out) ||
                  Z_TYPE(args) != IS_ARRAY)) {
-        zval_ptr_dtor(&callable);
-        if (Z_TYPE(args) != IS_UNDEF) {
-            zval_ptr_dtor(&args);
+        if (bailed_out || EG(exception) != NULL) {
+            swow_thread_run_take_end(EG(exception), run);
+        } else {
+            swow_thread_run_set_serialize_failure(run);
         }
+        swow_thread_zval_ptr_dtor_guarded(&callable);
+        swow_thread_zval_ptr_dtor_guarded(&args);
+        swow_thread_clear_exception_guarded();
         return;
     }
 
     if (unlikely(zend_eval_stringl(swow_thread_callable_wrapper,
                                    strlen(swow_thread_callable_wrapper),
                                    &wrapper, "swow_thread") != SUCCESS)) {
-        if (EG(exception) != NULL) {
-            zend_clear_exception();
-        }
+        swow_thread_clear_exception_guarded();
         cat_atomic_int32_store(&run->exit_status, 255);
         goto _done;
     }
@@ -502,9 +620,7 @@ static void swow_thread_run_callable(swow_thread_run_t *run)
     SWOW_G(thread.kill_ready) = false;
 
     if (cat_atomic_bool_load(&run->killed)) {
-        if (EG(exception) != NULL) {
-            zend_clear_exception();
-        }
+        swow_thread_clear_exception_guarded();
         cat_atomic_int32_store(&run->exit_status, -1);
         goto _done;
     }
@@ -564,10 +680,11 @@ static void swow_thread_run_callable(swow_thread_run_t *run)
     }
 
 _done:
-    zval_ptr_dtor(&wrapped);
-    zval_ptr_dtor(&wrapper);
-    zval_ptr_dtor(&args);
-    zval_ptr_dtor(&callable);
+    swow_thread_zval_ptr_dtor_guarded(&wrapped);
+    swow_thread_zval_ptr_dtor_guarded(&wrapper);
+    swow_thread_zval_ptr_dtor_guarded(&args);
+    swow_thread_zval_ptr_dtor_guarded(&callable);
+    swow_thread_clear_exception_guarded();
 }
 
 static void swow_thread_run_code(swow_thread_run_t *run)
@@ -596,20 +713,20 @@ static void swow_thread_run_code(swow_thread_run_t *run)
     SWOW_G(thread.kill_ready) = false;
 
     if (cat_atomic_bool_load(&run->killed)) {
-        if (EG(exception) != NULL) {
-            zend_clear_exception();
-        }
+        swow_thread_clear_exception_guarded();
         cat_atomic_int32_store(&run->exit_status, -1);
         return;
     }
 
     if (unlikely(!completed)) {
         swow_thread_run_take_end(EG(exception), run);
+        swow_thread_clear_exception_guarded();
         return;
     }
 
     if (EG(exception) != NULL) {
         swow_thread_run_take_end(EG(exception), run);
+        swow_thread_clear_exception_guarded();
     }
 }
 
@@ -626,6 +743,10 @@ static void swow_thread_entry(cat_data_t *data)
     PG(expose_php) = false;
     PG(auto_globals_jit) = true;
 
+#ifdef ZEND_SIGNALS
+    /* POSIX signal handlers are process-wide while SIGG(handlers) is per-thread */
+    SIGG(reset) = 0;
+#endif
     if (unlikely(php_request_startup() == FAILURE)) {
         goto _started;
     }
@@ -666,7 +787,21 @@ _started:
     uv_mutex_unlock(&run->lock);
 
     if (request_started) {
+        swow_thread_clear_exception_guarded();
+#ifdef ZEND_SIGNALS
+        SIGG(check) = 0;
+#endif
         php_request_shutdown(NULL);
+        /* zend_signal_deactivate() runs after clear_last_error() inside
+         * php_request_shutdown() and can populate last_error_* on this thread */
+        if (PG(last_error_message) != NULL) {
+            zend_string_release(PG(last_error_message));
+            PG(last_error_message) = NULL;
+        }
+        if (PG(last_error_file) != NULL) {
+            zend_string_release(PG(last_error_file));
+            PG(last_error_file) = NULL;
+        }
     }
 
     if (SWOW_G(thread.registered)) {
@@ -692,11 +827,7 @@ static zend_object *swow_thread_create_object(zend_class_entry *ce)
     s_thread->run = NULL;
     s_thread->thread = NULL;
     s_thread->id = 0;
-    s_thread->started = cat_false;
-    s_thread->waited = cat_false;
-    s_thread->failed = cat_false;
-    s_thread->detached = cat_false;
-    s_thread->killed = cat_false;
+    s_thread->status = SWOW_THREAD_STATUS_NONE;
 
     return &s_thread->std;
 }
@@ -776,8 +907,8 @@ SWOW_API cat_bool_t swow_thread_kill(swow_thread_t *thread)
 
     if (unlikely(run == NULL)) {
         cat_update_last_error(CAT_EINVAL,
-                              thread->started ? "Cannot kill the current thread" :
-                                                "Thread has not been started");
+                              (thread->status & SWOW_THREAD_STATUS_STARTED) ? "Cannot kill the current thread" :
+                                                                              "Thread has not been started");
         return cat_false;
     }
 
@@ -961,7 +1092,7 @@ static PHP_METHOD(Swow_Thread, runCode)
     s_thread->run = run;
     s_thread->thread = &run->thread;
     s_thread->id = swow_thread_id_to_long(cat_thread_get_id(&run->thread));
-    s_thread->started = cat_true;
+    s_thread->status |= SWOW_THREAD_STATUS_STARTED;
 
     if (unlikely(!cat_sem_acquire(&run->started, -1))) {
         zval_ptr_dtor(&thread);
@@ -1038,7 +1169,7 @@ static PHP_METHOD(Swow_Thread, start)
         Z_PARAM_LONG(timeout)
     ZEND_PARSE_PARAMETERS_END();
 
-    if (unlikely(s_thread->started)) {
+    if (unlikely(s_thread->status & (SWOW_THREAD_STATUS_STARTED | SWOW_THREAD_STATUS_STARTING))) {
         zend_throw_exception(swow_thread_exception_ce, "Thread has already been started", 0);
         RETURN_THROWS();
     }
@@ -1048,23 +1179,51 @@ static PHP_METHOD(Swow_Thread, start)
         RETURN_THROWS();
     }
 
-    if (unlikely(!swow_thread_serialize(&s_thread->callable, &callable, &callable_len))) {
-        if (EG(exception) == NULL) {
-            zend_throw_exception(swow_thread_exception_ce, "Failed to serialize the callable", 0);
-        }
-        RETURN_THROWS();
-    }
+    s_thread->status |= SWOW_THREAD_STATUS_STARTING;
 
-    if (unlikely(!swow_thread_serialize(&s_thread->args, &args, &args_len))) {
-        cat_sys_free((void *) callable);
-        if (EG(exception) == NULL) {
-            zend_throw_exception(swow_thread_exception_ce, "Failed to serialize the arguments", 0);
+    {
+        volatile cat_bool_t callable_ok = cat_false;
+        volatile cat_bool_t args_ok = cat_false;
+        volatile cat_bool_t bailed_out = cat_false;
+        const char *volatile saved_callable = NULL;
+
+        zend_try {
+            callable_ok = swow_thread_serialize(&s_thread->callable, &callable, &callable_len);
+            if (likely(callable_ok)) {
+                saved_callable = callable;
+                args_ok = swow_thread_serialize(&s_thread->args, &args, &args_len);
+            }
+        } zend_catch {
+            bailed_out = cat_true;
+        } zend_end_try();
+
+        if (unlikely(bailed_out)) {
+            s_thread->status &= ~SWOW_THREAD_STATUS_STARTING;
+            if (saved_callable != NULL) {
+                cat_sys_free((void *) saved_callable);
+            }
+            zend_bailout();
         }
-        RETURN_THROWS();
+        if (unlikely(!callable_ok)) {
+            s_thread->status &= ~SWOW_THREAD_STATUS_STARTING;
+            if (EG(exception) == NULL) {
+                zend_throw_exception(swow_thread_exception_ce, "Failed to serialize the callable", 0);
+            }
+            RETURN_THROWS();
+        }
+        if (unlikely(!args_ok)) {
+            s_thread->status &= ~SWOW_THREAD_STATUS_STARTING;
+            cat_sys_free((void *) callable);
+            if (EG(exception) == NULL) {
+                zend_throw_exception(swow_thread_exception_ce, "Failed to serialize the arguments", 0);
+            }
+            RETURN_THROWS();
+        }
     }
 
     run = swow_thread_run_create();
     if (unlikely(run == NULL)) {
+        s_thread->status &= ~SWOW_THREAD_STATUS_STARTING;
         cat_sys_free((void *) callable);
         cat_sys_free((void *) args);
         zend_throw_exception(swow_thread_exception_ce, "Failed to allocate the thread", 0);
@@ -1092,6 +1251,7 @@ static PHP_METHOD(Swow_Thread, start)
          * never drops its reference, and both have to be dropped here or the
          * run and the semaphore inside it leak
          */
+        s_thread->status &= ~SWOW_THREAD_STATUS_STARTING;
         swow_thread_run_release(run);
         swow_thread_run_release(run);
         swow_throw_exception_with_last(swow_thread_exception_ce);
@@ -1103,7 +1263,7 @@ static PHP_METHOD(Swow_Thread, start)
     s_thread->run = run;
     s_thread->thread = &run->thread;
     s_thread->id = swow_thread_id_to_long(cat_thread_get_id(&run->thread));
-    s_thread->started = cat_true;
+    s_thread->status = (s_thread->status & ~SWOW_THREAD_STATUS_STARTING) | SWOW_THREAD_STATUS_STARTED;
 
     if (unlikely(!cat_sem_acquire(&run->started, timeout))) {
         swow_throw_exception_with_last(swow_thread_exception_ce);
@@ -1131,8 +1291,7 @@ static void swow_thread_wait_failure(swow_thread_t *s_thread, const char *messag
     ZVAL_OBJ(&s_thread->result, EG(exception));
     EG(exception) = NULL;
 
-    s_thread->waited = cat_true;
-    s_thread->failed = cat_true;
+    s_thread->status |= SWOW_THREAD_STATUS_WAITED | SWOW_THREAD_STATUS_FAILED;
 
     ZVAL_COPY(&thrown, &s_thread->result);
     zend_throw_exception_object(&thrown);
@@ -1148,12 +1307,12 @@ static PHP_METHOD(Swow_Thread, wait)
         Z_PARAM_LONG(timeout)
     ZEND_PARSE_PARAMETERS_END();
 
-    if (likely(s_thread->waited)) {
-        if (unlikely(s_thread->killed)) {
+    if (likely(s_thread->status & SWOW_THREAD_STATUS_WAITED)) {
+        if (unlikely(s_thread->status & SWOW_THREAD_STATUS_KILLED)) {
             zend_throw_exception(swow_thread_exception_ce, "Thread was killed", 0);
             RETURN_THROWS();
         }
-        if (unlikely(s_thread->failed)) {
+        if (unlikely(s_thread->status & SWOW_THREAD_STATUS_FAILED)) {
             zval exception;
 
             ZVAL_COPY(&exception, &s_thread->result);
@@ -1165,12 +1324,12 @@ static PHP_METHOD(Swow_Thread, wait)
 
     if (unlikely(s_thread->run == NULL)) {
         zend_throw_exception(swow_thread_exception_ce,
-                             s_thread->started ? "Cannot wait for the current thread" :
-                                                 "Thread has not been started", 0);
+                             (s_thread->status & SWOW_THREAD_STATUS_STARTED) ? "Cannot wait for the current thread" :
+                                                                               "Thread has not been started", 0);
         RETURN_THROWS();
     }
 
-    if (unlikely(s_thread->detached)) {
+    if (unlikely(s_thread->status & SWOW_THREAD_STATUS_DETACHED)) {
         zend_throw_exception(swow_thread_exception_ce, "Thread has been detached", 0);
         RETURN_THROWS();
     }
@@ -1183,8 +1342,7 @@ static PHP_METHOD(Swow_Thread, wait)
     swow_thread_children_del(s_thread->run);
 
     if (cat_atomic_bool_load(&s_thread->run->killed)) {
-        s_thread->waited = cat_true;
-        s_thread->killed = cat_true;
+        s_thread->status |= SWOW_THREAD_STATUS_WAITED | SWOW_THREAD_STATUS_KILLED;
         zend_throw_exception(swow_thread_exception_ce, "Thread was killed", 0);
         RETURN_THROWS();
     }
@@ -1199,7 +1357,23 @@ static PHP_METHOD(Swow_Thread, wait)
 
         ZVAL_UNDEF(&exception);
         if (unlikely(!swow_thread_unserialize(s_thread->run->exception,
-                                              s_thread->run->exception_len, &exception))) {
+                                              s_thread->run->exception_len, &exception) ||
+                     EG(exception) != NULL)) {
+            if (EG(exception) != NULL &&
+                (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)))) {
+                zend_object *exit_exception = EG(exception);
+                EG(exception) = NULL;
+                if (Z_TYPE(exception) != IS_UNDEF) {
+                    zval_ptr_dtor(&exception);
+                }
+                if (EG(exception) != NULL) {
+                    zend_clear_exception();
+                }
+                swow_thread_wait_failure(s_thread, "Failed to unserialize the thread exception");
+                zend_clear_exception();
+                EG(exception) = exit_exception;
+                RETURN_THROWS();
+            }
             if (EG(exception) != NULL) {
                 zend_clear_exception();
             }
@@ -1218,8 +1392,7 @@ static PHP_METHOD(Swow_Thread, wait)
 
         zval_ptr_dtor(&s_thread->result);
         s_thread->result = exception;
-        s_thread->waited = cat_true;
-        s_thread->failed = cat_true;
+        s_thread->status |= SWOW_THREAD_STATUS_WAITED | SWOW_THREAD_STATUS_FAILED;
 
         {
             zval thrown;
@@ -1234,13 +1407,30 @@ static PHP_METHOD(Swow_Thread, wait)
         /* the thread ended with exit() or without a return value */
         zval_ptr_dtor(&s_thread->result);
         ZVAL_NULL(&s_thread->result);
-        s_thread->waited = cat_true;
+        s_thread->status |= SWOW_THREAD_STATUS_WAITED;
         RETURN_NULL();
     }
 
     ZVAL_UNDEF(&s_thread->result);
     if (unlikely(!swow_thread_unserialize(s_thread->run->result, s_thread->run->result_len,
-                                          &s_thread->result))) {
+                                          &s_thread->result) ||
+                 EG(exception) != NULL)) {
+        if (EG(exception) != NULL &&
+            (zend_is_unwind_exit(EG(exception)) || zend_is_graceful_exit(EG(exception)))) {
+            zend_object *exit_exception = EG(exception);
+            EG(exception) = NULL;
+            if (Z_TYPE(s_thread->result) != IS_UNDEF) {
+                zval_ptr_dtor(&s_thread->result);
+                ZVAL_UNDEF(&s_thread->result);
+            }
+            if (EG(exception) != NULL) {
+                zend_clear_exception();
+            }
+            swow_thread_wait_failure(s_thread, "Failed to unserialize the thread result");
+            zend_clear_exception();
+            EG(exception) = exit_exception;
+            RETURN_THROWS();
+        }
         if (EG(exception) != NULL) {
             zend_clear_exception();
         }
@@ -1251,8 +1441,11 @@ static PHP_METHOD(Swow_Thread, wait)
         swow_thread_wait_failure(s_thread, "Failed to unserialize the thread result");
         RETURN_THROWS();
     }
+    if (UNEXPECTED(Z_ISREF(s_thread->result))) {
+        zend_unwrap_reference(&s_thread->result);
+    }
 
-    s_thread->waited = cat_true;
+    s_thread->status |= SWOW_THREAD_STATUS_WAITED;
 
     RETURN_ZVAL(&s_thread->result, 1, 0);
 }
@@ -1279,23 +1472,23 @@ static PHP_METHOD(Swow_Thread, detach)
 
     if (unlikely(s_thread->run == NULL)) {
         zend_throw_exception(swow_thread_exception_ce,
-                             s_thread->started ? "Cannot detach the current thread" :
-                                                 "Thread has not been started", 0);
+                             (s_thread->status & SWOW_THREAD_STATUS_STARTED) ? "Cannot detach the current thread" :
+                                                                               "Thread has not been started", 0);
         RETURN_THROWS();
     }
 
-    if (unlikely(s_thread->waited)) {
+    if (unlikely(s_thread->status & SWOW_THREAD_STATUS_WAITED)) {
         zend_throw_exception(swow_thread_exception_ce, "Thread has already been waited", 0);
         RETURN_THROWS();
     }
 
-    if (s_thread->detached) {
+    if (s_thread->status & SWOW_THREAD_STATUS_DETACHED) {
         RETURN_THIS();
     }
 
     /* Keep the run in the children table so request shutdown can join it
      * before the extension is unloaded */
-    s_thread->detached = cat_true;
+    s_thread->status |= SWOW_THREAD_STATUS_DETACHED;
 
     RETURN_THIS();
 }
@@ -1320,7 +1513,7 @@ static PHP_METHOD(Swow_Thread, isStarted)
 
     ZEND_PARSE_PARAMETERS_NONE();
 
-    RETURN_BOOL(s_thread->started);
+    RETURN_BOOL((s_thread->status & SWOW_THREAD_STATUS_STARTED) != 0);
 }
 
 static zend_long swow_thread_id_to_long(cat_thread_id_t id)
@@ -1347,7 +1540,7 @@ static PHP_METHOD(Swow_Thread, isDetached)
 
     ZEND_PARSE_PARAMETERS_NONE();
 
-    RETURN_BOOL(s_thread->detached);
+    RETURN_BOOL((s_thread->status & SWOW_THREAD_STATUS_DETACHED) != 0);
 }
 
 static PHP_METHOD(Swow_Thread, getId)
@@ -1389,10 +1582,10 @@ static PHP_METHOD(Swow_Thread, __debugInfo)
 
     array_init(return_value);
     add_assoc_long(return_value, "id", s_thread->id);
-    add_assoc_bool(return_value, "started", s_thread->started != cat_false);
+    add_assoc_bool(return_value, "started", (s_thread->status & SWOW_THREAD_STATUS_STARTED) != 0);
     add_assoc_bool(return_value, "running",
                    s_thread->thread != NULL && cat_thread_is_running(s_thread->thread));
-    add_assoc_bool(return_value, "detached", s_thread->detached != cat_false);
+    add_assoc_bool(return_value, "detached", (s_thread->status & SWOW_THREAD_STATUS_DETACHED) != 0);
 }
 
 #define arginfo_class_Swow_Thread_getCurrent arginfo_class_Swow_Thread_detach
@@ -1421,7 +1614,7 @@ static PHP_METHOD(Swow_Thread, getCurrent)
         /* The child may run before thread creation writes the native ID back
          * to its parent, so query the calling thread directly. */
         s_current->id = swow_thread_id_to_long(cat_thread_get_current_id());
-        s_current->started = cat_true;
+        s_current->status |= SWOW_THREAD_STATUS_STARTED;
         ZVAL_COPY_VALUE(&SWOW_G(thread.current), &current);
     }
 
