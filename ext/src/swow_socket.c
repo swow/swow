@@ -28,6 +28,7 @@
 
 #include "zend_hash.h"
 #include "zend_types.h"
+#include "main/fopen_wrappers.h"
 
 #include <string.h>
 
@@ -616,6 +617,85 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Swow_Socket_enableCrypto, 
     ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
 ZEND_END_ARG_INFO()
 
+#ifdef CAT_SSL
+#define SWOW_SOCKET_CRYPTO_FETCH_BOOL(ht, key, field) do { \
+    zval *_zv = zend_hash_str_find((ht), CAT_STRL(key)); \
+    if (_zv != NULL) { \
+        bool _val = zend_is_true(_zv); \
+        if (UNEXPECTED(EG(exception))) { \
+            goto _cleanup; \
+        } \
+        (field) = _val; \
+    } \
+} while (0)
+
+static zend_always_inline bool swow_socket_crypto_fetch_int(
+    HashTable *ht, const char *key, size_t key_len, int *out
+)
+{
+    zval *zv = zend_hash_str_find(ht, key, key_len);
+    if (zv == NULL) {
+        return true;
+    }
+    zend_long val = zval_get_long(zv);
+    if (UNEXPECTED(EG(exception))) {
+        return false;
+    }
+    if (UNEXPECTED(val < INT_MIN)) {
+        *out = INT_MIN;
+    } else if (UNEXPECTED(val > INT_MAX)) {
+        *out = INT_MAX;
+    } else {
+        *out = (int) val;
+    }
+    return true;
+}
+
+static zend_always_inline bool swow_socket_crypto_fetch_str(
+    HashTable *ht, const char *key, size_t key_len, zend_string **holder, const char **out
+)
+{
+    zval *zv = zend_hash_str_find(ht, key, key_len);
+    if (zv == NULL) {
+        return true;
+    }
+    ZVAL_DEREF(zv);
+    if (Z_TYPE_P(zv) == IS_NULL) {
+        return true;
+    }
+    *holder = zval_try_get_string(zv);
+    if (UNEXPECTED(*holder == NULL)) {
+        return false;
+    }
+    *out = ZSTR_VAL(*holder);
+    return true;
+}
+
+static bool swow_socket_crypto_resolve_path(
+    zend_string *path, const char *option_name, char *resolved_path, const char **out, bool resolve_fs
+)
+{
+    if (path == NULL) {
+        return true;
+    }
+    if (swow_check_null_path(ZSTR_VAL(path), ZSTR_LEN(path))) {
+        zend_value_error("Path for %s in crypto options must not contain any null bytes", option_name);
+        return false;
+    }
+    if (!resolve_fs || ZSTR_LEN(path) == 0) {
+        return true;
+    }
+    if (expand_filepath(ZSTR_VAL(path), resolved_path) == NULL || php_check_open_basedir(resolved_path) != 0) {
+        if (!EG(exception)) {
+            swow_throw_exception(swow_socket_exception_ce, CAT_EINVAL, "Invalid path for %s in crypto options", option_name);
+        }
+        return false;
+    }
+    *out = resolved_path;
+    return true;
+}
+#endif
+
 static PHP_METHOD(Swow_Socket, enableCrypto)
 {
 #ifdef CAT_SSL
@@ -625,6 +705,16 @@ static PHP_METHOD(Swow_Socket, enableCrypto)
     cat_bool_t is_client = !cat_socket_is_server_connection(socket);
     cat_bool_t ret;
     cat_ssl_peer_fingerprint_t *fingerprints = NULL;
+    zend_string *ca_file_str = NULL;
+    zend_string *ca_path_str = NULL;
+    zend_string *alpn_protocols_str = NULL;
+    zend_string *passphrase_str = NULL;
+    zend_string *certificate_str = NULL;
+    zend_string *certificate_key_str = NULL;
+    zend_string *peer_name_str = NULL;
+    char resolved_ca_path[MAXPATHLEN];
+    char resolved_certificate[MAXPATHLEN];
+    char resolved_certificate_key[MAXPATHLEN];
 #ifdef CAT_SSL_HAVE_TLS_SNI
     swow_ssl_server_sni_data_t *sni_contexts = NULL;
 #endif // CAT_SSL_HAVE_TLS_SNI
@@ -642,14 +732,18 @@ static PHP_METHOD(Swow_Socket, enableCrypto)
     bool allow_common_name = true;
     bool strict_wildcard = false;
     if (options_array != NULL) {
-        swow_hash_str_fetch_bool_field(options_array, "verify_peer", options.verify_peer);
-        swow_hash_str_fetch_bool_field(options_array, "verify_peer_name", options.verify_peer_name);
-        swow_hash_str_fetch_bool_field(options_array, "allow_self_signed", options.allow_self_signed);
-        swow_hash_str_fetch_bool_field(options_array, "peer_name_allow_cn", allow_common_name);
-        swow_hash_str_fetch_bool_field(options_array, "peer_name_strict_wildcard", strict_wildcard);
-        swow_hash_str_fetch_int(options_array, "verify_depth", &options.verify_depth);
-        swow_hash_str_fetch_str(options_array, "ca_file", &options.ca_file);
-        swow_hash_str_fetch_str(options_array, "ca_path", &options.ca_path);
+        SWOW_SOCKET_CRYPTO_FETCH_BOOL(options_array, "verify_peer", options.verify_peer);
+        SWOW_SOCKET_CRYPTO_FETCH_BOOL(options_array, "verify_peer_name", options.verify_peer_name);
+        SWOW_SOCKET_CRYPTO_FETCH_BOOL(options_array, "allow_self_signed", options.allow_self_signed);
+        SWOW_SOCKET_CRYPTO_FETCH_BOOL(options_array, "peer_name_allow_cn", allow_common_name);
+        SWOW_SOCKET_CRYPTO_FETCH_BOOL(options_array, "peer_name_strict_wildcard", strict_wildcard);
+        if (!swow_socket_crypto_fetch_int(options_array, CAT_STRL("verify_depth"), &options.verify_depth) ||
+            !swow_socket_crypto_fetch_str(options_array, CAT_STRL("ca_file"), &ca_file_str, &options.ca_file) ||
+            !swow_socket_crypto_resolve_path(ca_file_str, "ca_file", NULL, &options.ca_file, false) ||
+            !swow_socket_crypto_fetch_str(options_array, CAT_STRL("ca_path"), &ca_path_str, &options.ca_path) ||
+            !swow_socket_crypto_resolve_path(ca_path_str, "ca_path", resolved_ca_path, &options.ca_path, true)) {
+            goto _cleanup;
+        }
         if (options.ca_file == NULL) {
             options.ca_file = zend_ini_string((char *) ZEND_STRL("openssl.cafile"), 0);
             // note: we must check if zend_ini_string returns NULL because we do not register "openssl.cafile" ini option
@@ -657,17 +751,27 @@ static PHP_METHOD(Swow_Socket, enableCrypto)
             options.no_client_ca_list = cat_true;
         }
 #ifdef CAT_SSL_HAVE_SECURITY_LEVEL
-        swow_hash_str_fetch_int(options_array, "security_level", &options.security_level);
+        if (!swow_socket_crypto_fetch_int(options_array, CAT_STRL("security_level"), &options.security_level)) {
+            goto _cleanup;
+        }
 #endif
 #ifdef CAT_SSL_HAVE_TLS_ALPN
-        swow_hash_str_fetch_str(options_array, "alpn_protocols", &options.alpn_protocols);
+        if (!swow_socket_crypto_fetch_str(options_array, CAT_STRL("alpn_protocols"), &alpn_protocols_str, &options.alpn_protocols)) {
+            goto _cleanup;
+        }
 #endif
-        swow_hash_str_fetch_str(options_array, "passphrase", &options.passphrase);
-        swow_hash_str_fetch_str(options_array, "certificate", &options.certificate);
-        swow_hash_str_fetch_str(options_array, "certificate_key", &options.certificate_key);
-        swow_hash_str_fetch_bool_field(options_array, "no_ticket", options.no_ticket);
-        swow_hash_str_fetch_bool_field(options_array, "no_compression", options.no_compression);
-        swow_hash_str_fetch_str(options_array, "peer_name", &options.peer_name);
+        if (!swow_socket_crypto_fetch_str(options_array, CAT_STRL("passphrase"), &passphrase_str, &options.passphrase) ||
+            !swow_socket_crypto_fetch_str(options_array, CAT_STRL("certificate"), &certificate_str, &options.certificate) ||
+            !swow_socket_crypto_resolve_path(certificate_str, "certificate", resolved_certificate, &options.certificate, true) ||
+            !swow_socket_crypto_fetch_str(options_array, CAT_STRL("certificate_key"), &certificate_key_str, &options.certificate_key) ||
+            !swow_socket_crypto_resolve_path(certificate_key_str, "certificate_key", resolved_certificate_key, &options.certificate_key, true)) {
+            goto _cleanup;
+        }
+        SWOW_SOCKET_CRYPTO_FETCH_BOOL(options_array, "no_ticket", options.no_ticket);
+        SWOW_SOCKET_CRYPTO_FETCH_BOOL(options_array, "no_compression", options.no_compression);
+        if (!swow_socket_crypto_fetch_str(options_array, CAT_STRL("peer_name"), &peer_name_str, &options.peer_name)) {
+            goto _cleanup;
+        }
 
         zval *zpeer_fingerprint = zend_hash_str_find(options_array, CAT_STRL("peer_fingerprint"));
         if (zpeer_fingerprint != NULL) {
@@ -695,12 +799,35 @@ static PHP_METHOD(Swow_Socket, enableCrypto)
     ret = cat_socket_enable_crypto(socket, &options);
 
     if (UNEXPECTED(!ret)) {
-        swow_throw_exception_with_last(swow_socket_exception_ce);
+        if (!EG(exception)) {
+            swow_throw_exception_with_last(swow_socket_exception_ce);
+        }
     } else {
         RETVAL_THIS();
     }
 
 _cleanup:
+    if (ca_file_str != NULL) {
+        zend_string_release(ca_file_str);
+    }
+    if (ca_path_str != NULL) {
+        zend_string_release(ca_path_str);
+    }
+    if (alpn_protocols_str != NULL) {
+        zend_string_release(alpn_protocols_str);
+    }
+    if (passphrase_str != NULL) {
+        zend_string_release(passphrase_str);
+    }
+    if (certificate_str != NULL) {
+        zend_string_release(certificate_str);
+    }
+    if (certificate_key_str != NULL) {
+        zend_string_release(certificate_key_str);
+    }
+    if (peer_name_str != NULL) {
+        zend_string_release(peer_name_str);
+    }
 #ifdef CAT_SSL_HAVE_TLS_SNI
     if (sni_contexts != NULL) {
         swow_ssl_server_sni_data_free(sni_contexts);
@@ -853,32 +980,43 @@ static PHP_METHOD_EX(Swow_Socket, _read, bool once, bool may_address, bool peek)
         } else {
             ret = cat_socket_peek_ex(socket, ptr, size, timeout);
         }
+        SWOW_BUFFER_UNLOCK(s_buffer);
+        if (EXPECTED(ret > 0)) {
+            swow_buffer_virtual_write(s_buffer, offset, ret);
+        }
     } else {
         char address[CAT_SOCKADDR_MAX_PATH];
         size_t address_length = sizeof(address);
-        int port;
+        int port = 0;
         if (!peek) {
             ZEND_ASSERT(once);
             ret = cat_socket_recv_from_ex(socket, ptr, size, address, &address_length, &port, timeout);
         } else {
             ret = cat_socket_peek_from_ex(socket, ptr, size, address, &address_length, &port, timeout);
         }
-        if (z_address != NULL) {
-            if (address_length == 0 || address_length > sizeof(address) /* error */) {
-                ZEND_TRY_ASSIGN_REF_EMPTY_STRING(z_address);
-            } else {
-                ZEND_TRY_ASSIGN_REF_STRINGL(z_address, address, address_length);
+        /* Unlock and update buffer length before reference assignment invokes user destructors */
+        SWOW_BUFFER_UNLOCK(s_buffer);
+        if (EXPECTED(ret > 0)) {
+            swow_buffer_virtual_write(s_buffer, offset, ret);
+        }
+        if (EXPECTED(ret >= 0)) {
+            if (z_address != NULL) {
+                if (address_length == 0 || address_length > sizeof(address) /* error */) {
+                    ZEND_TRY_ASSIGN_REF_EMPTY_STRING(z_address);
+                } else {
+                    ZEND_TRY_ASSIGN_REF_STRINGL(z_address, address, address_length);
+                }
+                if (UNEXPECTED(EG(exception))) {
+                    RETURN_THROWS();
+                }
+            }
+            if (z_port != NULL) {
+                ZEND_TRY_ASSIGN_REF_LONG(z_port, port);
+                if (UNEXPECTED(EG(exception))) {
+                    RETURN_THROWS();
+                }
             }
         }
-        if (z_port != NULL) {
-            ZEND_TRY_ASSIGN_REF_LONG(z_port, port);
-        }
-    }
-
-    SWOW_BUFFER_UNLOCK(s_buffer);
-
-    if (EXPECTED(ret > 0)) {
-        swow_buffer_virtual_write(s_buffer, offset, ret);
     }
 
     /* also for socket exception getReturnValue */
@@ -1025,7 +1163,11 @@ static PHP_METHOD_EX(Swow_Socket, _readString, bool once, bool may_address, bool
     }
 
     ptr = ZSTR_VAL(string);
-    while (1) {
+    {
+        char address[CAT_SOCKADDR_MAX_PATH];
+        size_t address_length = sizeof(address);
+        int port = 0;
+
         if (!want_address) {
             if (!peek) {
                 if (!once) {
@@ -1037,44 +1179,49 @@ static PHP_METHOD_EX(Swow_Socket, _readString, bool once, bool may_address, bool
                 ret = cat_socket_peek_ex(socket, ptr, size, timeout);
             }
         } else {
-            char address[CAT_SOCKADDR_MAX_PATH];
-            size_t address_length = sizeof(address);
-            int port;
             if (!peek) {
                 ZEND_ASSERT(once);
                 ret = cat_socket_recv_from_ex(socket, ptr, size, address, &address_length, &port, timeout);
             } else {
                 ret = cat_socket_peek_from_ex(socket, ptr, size, address, &address_length, &port, timeout);
             }
+        }
+
+        /* solve string return value */
+        if (EXPECTED(ret > 0)) {
+            ZSTR_VAL(string)[ZSTR_LEN(string) = ret] = '\0';
+        } else {
+            zend_string_release_ex(string, 0);
+            string = zend_empty_string;
+        }
+
+        /* also for socket exception getReturnValue */
+        RETVAL_STR(string);
+
+        /* handle error */
+        if (UNEXPECTED(ret < 0 || (!once && ret != size))) {
+            swow_throw_call_exception_with_last(swow_socket_exception_ce);
+            RETURN_THROWS();
+        }
+
+        if (want_address) {
             if (z_address != NULL) {
                 if (address_length == 0 || address_length > sizeof(address)) {
                     ZEND_TRY_ASSIGN_REF_EMPTY_STRING(z_address);
                 } else {
                     ZEND_TRY_ASSIGN_REF_STRINGL(z_address, address, address_length);
                 }
+                if (UNEXPECTED(EG(exception))) {
+                    RETURN_THROWS();
+                }
             }
             if (z_port != NULL) {
                 ZEND_TRY_ASSIGN_REF_LONG(z_port, port);
+                if (UNEXPECTED(EG(exception))) {
+                    RETURN_THROWS();
+                }
             }
         }
-        break;
-    }
-
-    /* solve string return value */
-    if (EXPECTED(ret > 0)) {
-        ZSTR_VAL(string)[ZSTR_LEN(string) = ret] = '\0';
-    } else {
-        zend_string_release_ex(string, 0);
-        string = zend_empty_string;
-    }
-
-    /* also for socket exception getReturnValue */
-    RETVAL_STR(string);
-
-    /* handle error */
-    if (UNEXPECTED(ret < 0 || (!once && ret != size))) {
-        swow_throw_call_exception_with_last(swow_socket_exception_ce);
-        RETURN_THROWS();
     }
 }
 
@@ -1202,51 +1349,92 @@ static PHP_METHOD_EX(Swow_Socket, _write, bool single, bool may_address)
             do {
                 zval *z_tmp;
                 uint32_t vector_list_array_index = 0;
+                GC_TRY_ADDREF(vector_list_array);
                 ZEND_HASH_FOREACH_VAL(vector_list_array, z_tmp) {
+                    zval z_data;
+                    if (UNEXPECTED(vector_list_array_index >= vector_list_array_count)) {
+                        break;
+                    }
+                    ZVAL_DEREF(z_tmp);
                     /* the last one can be null */
                     if (Z_ISNULL_P(z_tmp)) {
                         break;
                     }
+                    ZVAL_UNDEF(&z_data);
                     /* [array|string|Stringable|Buffer] */
                     if (Z_TYPE_P(z_tmp) == IS_ARRAY) {
                         /* array include parameters */
                         HashTable *vector_elements_array = Z_ARR_P(z_tmp);
                         uint32_t vector_elements_array_count = zend_hash_num_elements(vector_elements_array);
                         if (UNEXPECTED(vector_elements_array_count < 1 || vector_elements_array_count > 3)) {
+                            zend_array_release(vector_list_array);
                             zend_argument_value_error(1, "[%u] must have 1 to 3 elements, %u given", vector_list_array_index, vector_elements_array_count);
                             goto _error;
                         }
                         uint32_t index = 0;
+                        zval *z_elem;
+                        /* Retain the sub-array across __toString() or type conversion re-entrancy */
+                        GC_TRY_ADDREF(vector_elements_array);
                         /* [string|Stringable|Buffer, start, length] */
-                        ZEND_HASH_FOREACH_VAL(vector_elements_array, z_tmp) {
-                            ZEND_ASSERT(index == 0 || index == 1 || index == 2);
+                        ZEND_HASH_FOREACH_VAL(vector_elements_array, z_elem) {
+                            if (UNEXPECTED(index >= 3)) {
+                                break;
+                            }
+                            ZVAL_DEREF(z_elem);
                             if (index == 0) {
-                                if (UNEXPECTED(!swow_parse_arg_buffer_or_stringable_for_reading(z_tmp, &s_buffer, &string, 1))) {
-                                    zend_argument_type_error(1, "[%u][0] ($data) must be of type string or %s, %s given", vector_list_array_index, ZSTR_VAL(swow_buffer_ce->name), zend_zval_type_name(z_tmp));
+                                ZVAL_COPY(&z_data, z_elem);
+                                if (UNEXPECTED(!swow_parse_arg_buffer_or_stringable_for_reading(&z_data, &s_buffer, &string, 1))) {
+                                    zval_ptr_dtor(&z_data);
+                                    if (!EG(exception)) {
+                                        zend_argument_type_error(1, "[%u][0] ($data) must be of type string or %s, %s given", vector_list_array_index, ZSTR_VAL(swow_buffer_ce->name), zend_zval_type_name(z_elem));
+                                    }
+                                    zend_array_release(vector_elements_array);
+                                    zend_array_release(vector_list_array);
                                     goto _error;
                                 }
                             } else if (index == 1) {
-                                if (UNEXPECTED(z_tmp != NULL && !swow_parse_arg_long(z_tmp, &start, NULL, false, 1))) {
-                                    zend_argument_type_error(1, "[%u][1] ($start) must be of type int, %s given", vector_list_array_index, zend_zval_type_name(z_tmp));
+                                if (UNEXPECTED(!swow_parse_arg_long(z_elem, &start, NULL, false, 1))) {
+                                    zval_ptr_dtor(&z_data);
+                                    if (!EG(exception)) {
+                                        zend_argument_type_error(1, "[%u][1] ($start) must be of type int, %s given", vector_list_array_index, zend_zval_type_name(z_elem));
+                                    }
+                                    zend_array_release(vector_elements_array);
+                                    zend_array_release(vector_list_array);
                                     goto _error;
                                 }
                             } else if (index == 2) {
-                                if (UNEXPECTED(z_tmp != NULL && !swow_parse_arg_long(z_tmp, &length, NULL, false, 1))) {
-                                    zend_argument_type_error(1, "[%u][2] ($length) must be of type int, %s given", vector_list_array_index, zend_zval_type_name(z_tmp));
+                                if (UNEXPECTED(!swow_parse_arg_long(z_elem, &length, NULL, false, 1))) {
+                                    zval_ptr_dtor(&z_data);
+                                    if (!EG(exception)) {
+                                        zend_argument_type_error(1, "[%u][2] ($length) must be of type int, %s given", vector_list_array_index, zend_zval_type_name(z_elem));
+                                    }
+                                    zend_array_release(vector_elements_array);
+                                    zend_array_release(vector_list_array);
                                     goto _error;
                                 }
                             }
                             index++;
                         } ZEND_HASH_FOREACH_END();
-                    } else if (!swow_parse_arg_buffer_or_stringable_for_reading(z_tmp, &s_buffer, &string, 1)) {
-                        zend_argument_type_error(1, "[%u] ($stringable) must be of type string, array or %s, %s given", vector_list_array_index, ZSTR_VAL(swow_buffer_ce->name), zend_zval_type_name(z_tmp));
-                        goto _error;
+                        zend_array_release(vector_elements_array);
+                    } else {
+                        ZVAL_COPY(&z_data, z_tmp);
+                        if (UNEXPECTED(!swow_parse_arg_buffer_or_stringable_for_reading(&z_data, &s_buffer, &string, 1))) {
+                            zval_ptr_dtor(&z_data);
+                            if (!EG(exception)) {
+                                zend_argument_type_error(1, "[%u] ($stringable) must be of type string, array or %s, %s given", vector_list_array_index, ZSTR_VAL(swow_buffer_ce->name), zend_zval_type_name(z_tmp));
+                            }
+                            zend_array_release(vector_list_array);
+                            goto _error;
+                        }
                     }
                     ptr = swow_buffer_or_string_get_readable_space_v(s_buffer, string, start, &length, 1, vector_list_array_index, 1);
                     if (UNEXPECTED(ptr == NULL)) {
+                        zval_ptr_dtor(&z_data);
+                        zend_array_release(vector_list_array);
                         goto _error;
                     }
                     if (length == 0) {
+                        zval_ptr_dtor(&z_data);
                         goto _next;
                     }
                     if (s_buffer != NULL) {
@@ -1254,6 +1442,10 @@ static PHP_METHOD_EX(Swow_Socket, _write, bool single, bool may_address)
                         if (buffer_string != NULL) {
                             strings[buffer_count++] = zend_string_copy(buffer_string);
                         }
+                        zval_ptr_dtor(&z_data);
+                    } else {
+                        strings[buffer_count++] = string;
+                        ZVAL_UNDEF(&z_data);
                     }
                     vector[vector_count].base = ptr;
                     vector[vector_count].length = length;
@@ -1266,6 +1458,7 @@ static PHP_METHOD_EX(Swow_Socket, _write, bool single, bool may_address)
                     length = -1;
                     vector_list_array_index++;
                 } ZEND_HASH_FOREACH_END();
+                zend_array_release(vector_list_array);
                 if (UNEXPECTED(vector_count == 0)) {
                     goto _return;
                 }
@@ -1301,7 +1494,7 @@ static PHP_METHOD_EX(Swow_Socket, _write, bool single, bool may_address)
         vector[0].length = length;
     }
     if (timeout_is_null) {
-        timeout = cat_socket_get_read_timeout(socket);
+        timeout = cat_socket_get_write_timeout(socket);
     }
 
     /* write */
@@ -1437,7 +1630,7 @@ static PHP_METHOD(Swow_Socket, sendFile)
     ssize_t written;
 
     ZEND_PARSE_PARAMETERS_START(1, 4)
-        Z_PARAM_STR(filename)
+        Z_PARAM_PATH_STR(filename)
         Z_PARAM_OPTIONAL
         Z_PARAM_LONG(offset)
         Z_PARAM_LONG(length)
