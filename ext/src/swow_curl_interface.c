@@ -613,6 +613,21 @@ static void swow_curl_call_callback(
     ch->in_callback = was_in_callback;
 }
 
+#if PHP_VERSION_ID < 80600
+/* Isolate zend_try so an allocation failure cannot unwind through libcurl and
+ * callers such as curl_write() do not get -Wclobbered on arguments. */
+static zend_never_inline bool swow_curl_smart_str_appendl(smart_str *buf, const char *data, size_t length)
+{
+    volatile bool failed = false;
+    zend_try {
+        smart_str_appendl(buf, data, length);
+    } zend_catch {
+        failed = true;
+    } zend_end_try();
+    return !failed;
+}
+#endif
+
 /* {{{ curl_write */
 static size_t curl_write(char *data, size_t size, size_t nmemb, void *ctx)
 {
@@ -649,16 +664,7 @@ static size_t curl_write(char *data, size_t size, size_t nmemb, void *ctx)
 # endif
                 }
 #else
-                /* An allocation failure must not unwind through libcurl: the
-                 * callback guard would stay set and the transfer state would be
-                 * corrupted. Report a write error instead */
-                bool append_failed = false;
-                zend_try {
-                    smart_str_appendl(&write_handler->buf, data, length);
-                } zend_catch {
-                    append_failed = true;
-                } zend_end_try();
-                if (UNEXPECTED(append_failed)) {
+                if (UNEXPECTED(!swow_curl_smart_str_appendl(&write_handler->buf, data, length))) {
 # ifdef CURL_WRITEFUNC_ERROR
                     return CURL_WRITEFUNC_ERROR;
 # else
