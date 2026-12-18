@@ -38,7 +38,11 @@
 #include "cat_socket.h"
 #include "swow_stream.h"
 
-// from main/streams/plain_wrapper.c @ e596efcdd77788644848ca44133022a434ef519e
+// from main/streams/plain_wrapper.c @ d0c5eabb7793c9694bb9533ebfd82135c8cdc754
+// Note: _swow_stream_fopen_temporary_file() is currently unused and does not pass
+// PHP_TMP_FILE_TRACK because php_track_temporary_file() is static and writes to
+// core's file-static tracked_temporary_files list; only php_untrack_temporary_file()
+// is called on close for temporary streams created by PHP core.
 
 #include "php.h"
 #include "php_globals.h"
@@ -1656,6 +1660,9 @@ static int swow_stdiop_fs_close(php_stream *stream, int close_handle)
                 cat_fs_unlink(ZSTR_VAL(data->temp_name));
                 UPDATE_ERRNO_FROM_CAT();
             }
+#ifdef PHP_TMP_FILE_TRACK
+            php_untrack_temporary_file(data->temp_name);
+#endif
             /* temporary streams are never persistent */
             zend_string_release_ex(data->temp_name, 0);
             data->temp_name = NULL;
