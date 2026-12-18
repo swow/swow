@@ -77,9 +77,6 @@ static PHP_FUNCTION(swow_pcntl_fork)
     /* Background threads do not survive fork; join before copying their locks. */
     bool restart_debug_sampler = swow_debug_sampler_stop();
     original_pcntl_fork(INTERNAL_FUNCTION_PARAM_PASSTHRU);
-    if (restart_debug_sampler && !swow_debug_sampler_start()) {
-        RETURN_THROWS();
-    }
     /* pcntl_fork() reports the child as 0 and an error as false, and the loop
      * belongs to the child that was created */
     if (Z_TYPE_P(return_value) == IS_LONG && Z_LVAL_P(return_value) == 0) {
@@ -87,6 +84,9 @@ static PHP_FUNCTION(swow_pcntl_fork)
          * TODO: kill all coroutines?  */
         cat_event_fork();
         swow_signal_interrupt_after_fork_child();
+    }
+    if (restart_debug_sampler && !swow_debug_sampler_start()) {
+        RETURN_THROWS();
     }
 }
 

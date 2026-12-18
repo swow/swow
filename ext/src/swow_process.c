@@ -205,6 +205,13 @@ static zend_object *swow_process_exit_status_create_object(zend_class_entry *ce)
 
 static cat_bool_t swow_child_process_check_open(swow_child_process_t *s_process)
 {
+    /* an object that never ran its constructor holds no process and no pid,
+     * and acting on it would address pid -1 */
+    if (UNEXPECTED(s_process->process == NULL && s_process->pid < 0)) {
+        swow_throw_exception(swow_process_exception_ce, 0, "Process has not been started");
+        return cat_false;
+    }
+
     if (UNEXPECTED(s_process->closed)) {
         swow_throw_exception(swow_process_exception_ce, 0, "Process has been closed");
         return cat_false;
@@ -426,17 +433,14 @@ static PHP_METHOD(Swow_Process_ChildProcess, fork)
 
     bool restart_debug_sampler = swow_debug_sampler_stop();
     pid = cat_os_fork();
-    if (restart_debug_sampler && !swow_debug_sampler_start()) {
-        RETURN_THROWS();
-    }
-    if (pid < 0) {
-        swow_throw_exception_with_last(swow_process_exception_ce);
-        RETURN_THROWS();
-    }
-
     if (pid == 0) {
         zval retval;
         int exit_code = 0;
+
+        swow_signal_interrupt_after_fork_child();
+        if (restart_debug_sampler && !swow_debug_sampler_start()) {
+            _exit(1);
+        }
 
         if (zend_fcall_info_init(zcallback, 0, &fci, &fcc, NULL, NULL) == SUCCESS) {
             fci.retval = &retval;
@@ -456,6 +460,13 @@ static PHP_METHOD(Swow_Process_ChildProcess, fork)
         }
 
         _exit(exit_code);
+    }
+    if (restart_debug_sampler && !swow_debug_sampler_start()) {
+        RETURN_THROWS();
+    }
+    if (pid < 0) {
+        swow_throw_exception_with_last(swow_process_exception_ce);
+        RETURN_THROWS();
     }
 
     object_init_ex(return_value, swow_child_process_ce);
@@ -1177,9 +1188,13 @@ static void swow_pcntl_wait_common(INTERNAL_FUNCTION_PARAMETERS, zend_long pid, 
     }
 
     status = (int) zval_get_long(z_status);
+    if (UNEXPECTED(EG(exception))) {
+        RETURN_THROWS();
+    }
     if (z_rusage != NULL) {
-        z_rusage = zend_try_array_init(z_rusage);
-        if (z_rusage == NULL) {
+        /* Keep z_rusage pointing to the IS_REFERENCE slot so typed property
+         * bindings attached while wait4 sleeps are still enforced on write-back */
+        if (zend_try_array_init(z_rusage) == NULL) {
             RETURN_THROWS();
         }
         memset(&rusage, 0, sizeof(rusage));
@@ -1197,11 +1212,24 @@ static void swow_pcntl_wait_common(INTERNAL_FUNCTION_PARAMETERS, zend_long pid, 
         }
         /* the coroutine was cancelled (an exception may be pending): fail as an interrupted
          * native wait does, leaving the status untouched */
-    } else if (z_rusage != NULL) {
-        swow_pcntl_rusage_to_array(&rusage, z_rusage);
+        RETURN_LONG(-1);
+    }
+    if (z_rusage != NULL) {
+        /* the reference may hold another value or type source now, because a coroutine
+         * that ran while this one waited can rebind or assign to the same variable */
+        zval tmp_rusage;
+        array_init(&tmp_rusage);
+        swow_pcntl_rusage_to_array(&rusage, &tmp_rusage);
+        ZEND_TRY_ASSIGN_REF_TMP(z_rusage, &tmp_rusage);
+        if (UNEXPECTED(EG(exception))) {
+            RETURN_THROWS();
+        }
     }
 
     ZEND_TRY_ASSIGN_REF_LONG(z_status, status);
+    if (UNEXPECTED(EG(exception))) {
+        RETURN_THROWS();
+    }
 
     RETURN_LONG((zend_long) child_id);
 }
