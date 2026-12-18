@@ -52,7 +52,7 @@ try {
     $socket->connect('192.0.0.1', 1234);
     echo "Connect should not success\n";
 } catch (SocketException $e) {
-    Assert::same($e->getCode(), Errno::ETIMEDOUT);
+    Assert::oneOf($e->getCode(), (getenv('OFFLINE') || getenv('SKIP_ONLINE_TESTS')) ? [Errno::ETIMEDOUT, Errno::ENETUNREACH] : [Errno::ETIMEDOUT]);
 } finally {
     $socket->close();
 }

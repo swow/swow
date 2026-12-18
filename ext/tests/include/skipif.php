@@ -187,7 +187,7 @@ function skip_if_max_open_files_less_than(int $number): void
 
 function skip_if_offline(): void
 {
-    skip_if(getenv('OFFLINE'), 'Internet connection required');
+    skip_if((bool) getenv('OFFLINE') || (bool) getenv('SKIP_ONLINE_TESTS'), 'Internet connection required');
 }
 
 function skip_if_cannot_create_fifo(): void

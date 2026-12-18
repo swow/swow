@@ -23,6 +23,8 @@ use Swow\Process\ProcessExitStatus;
 use Swow\Process\ProcessInterface;
 use Swow\Signal;
 
+use function getenv;
+
 /**
  * @internal
  */
@@ -30,6 +32,13 @@ use Swow\Signal;
 #[RequiresOperatingSystem('Linux|Darwin')]
 final class ChildProcessForkTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        if (getenv('SWOW_TSAN') !== false) {
+            $this->markTestSkipped('TSan treats fiber creation as multi-threaded before fork and disables signal interceptors in forked children');
+        }
+    }
+
     public function testForkReturnsProcess(): void
     {
         $process = ChildProcess::fork(static fn(): int => 0);

@@ -25,6 +25,7 @@ use Swow\Process\WorkerContext;
 use Swow\Signal;
 
 use function count;
+use function getenv;
 
 use const FILE_APPEND;
 use const FILE_IGNORE_NEW_LINES;
@@ -36,6 +37,13 @@ use const LOCK_EX;
 #[RequiresOperatingSystem('Linux|Darwin')]
 final class ForkProcessManagerLifecycleTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        if (getenv('SWOW_TSAN') !== false) {
+            $this->markTestSkipped('TSan treats fiber creation as multi-threaded before fork and disables signal interceptors in forked children');
+        }
+    }
+
     public function testExitedWorkersRestartWithFreshProcessIds(): void
     {
         $manager = (new ForkProcessManager(1))->setMaxRestartCount(1)->setMaxWaitTime(0);

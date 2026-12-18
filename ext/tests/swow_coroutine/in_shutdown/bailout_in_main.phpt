@@ -2,6 +2,9 @@
 swow_coroutine/in_shutdown: bailout in main
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan cannot handle PHP bailout');
+}
 require __DIR__ . '/../../include/skipif.php';
 
 if (memory_get_usage() === 0) {

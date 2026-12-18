@@ -2,6 +2,9 @@
 swow_misc: trig user warning in coroutine 8.4+
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan cannot handle PHP bailout');
+}
 require __DIR__ . '/../include/skipif.php';
 needs_php_version('>=', '8.4');
 ?>

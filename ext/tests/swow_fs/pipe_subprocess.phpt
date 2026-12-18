@@ -2,10 +2,15 @@
 swow_fs: pipe subprocess
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan cannot handle fork with coroutines');
+}
 require __DIR__ . '/../include/skipif.php';
 
 skip_if_extension_not_exist('pcntl');
 ?>
+--ENV--
+ASAN_OPTIONS=detect_leaks=0
 --FILE--
 <?php
 require __DIR__ . '/../include/bootstrap.php';

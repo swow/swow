@@ -2,6 +2,9 @@
 swow_coroutine: deadlock
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan sigaction interceptor ignores SIG_DFL when SA_SIGINFO is set');
+}
 require __DIR__ . '/../include/skipif.php';
 ?>
 --FILE--

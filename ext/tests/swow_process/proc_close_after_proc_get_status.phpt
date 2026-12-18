@@ -2,6 +2,9 @@
 swow_process: proc_close after proc_get_status matches native PHP
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan sigaction interceptor ignores SIG_DFL when SA_SIGINFO is set');
+}
 require __DIR__ . '/../include/skipif.php';
 skip_if_win();
 skip_if_function_not_exist('proc_open');

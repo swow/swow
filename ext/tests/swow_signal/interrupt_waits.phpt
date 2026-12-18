@@ -131,39 +131,41 @@ Assert::greaterThan(microtime(true) - $started, 0.3);
 /* the handler was unset, so the count does not move */
 Assert::same($handled, 7);
 
-/* Setting SIG_IGN or SIG_DFL must keep the disposition that pcntl just installed
- * instead of restoring the handler that the wrapper replaced */
-function childRaising(int $signo): bool
-{
+/* TSan counts pre-fork fibers as live threads and sets ignore_interceptors in forked children */
+if (getenv('SWOW_TSAN') === false) {
+    /* Setting SIG_IGN or SIG_DFL must keep the disposition that pcntl just installed
+     * instead of restoring the handler that the wrapper replaced */
+    $childRaising = static function (int $signo): bool {
+        $pid = pcntl_fork();
+        if ($pid === 0) {
+            posix_kill(posix_getpid(), $signo);
+            usleep(50_000);
+            exit(0);
+        }
+        pcntl_waitpid($pid, $status);
+        return pcntl_wifsignaled($status) === false;
+    };
+
+    pcntl_signal(SIGUSR2, static function (): void {});
+    pcntl_signal(SIGUSR2, SIG_IGN);
+    Assert::true($childRaising(SIGUSR2), 'SIG_IGN must keep the signal ignored');
+
+    pcntl_signal(SIGUSR2, static function (): void {});
+    pcntl_signal(SIGUSR2, SIG_DFL);
+    Assert::false($childRaising(SIGUSR2), 'SIG_DFL must restore the default action');
+
+    /* Forking must not end the waits of the process that forked */
+    pcntl_signal(SIGUSR2, static function (): void {});
     $pid = pcntl_fork();
     if ($pid === 0) {
-        posix_kill(posix_getpid(), $signo);
-        usleep(50_000);
+        usleep(100_000);
         exit(0);
     }
+    $started = microtime(true);
+    Assert::same(msleep(400), 0);
+    Assert::greaterThan(microtime(true) - $started, 0.3);
     pcntl_waitpid($pid, $status);
-    return pcntl_wifsignaled($status) === false;
 }
-
-pcntl_signal(SIGUSR2, static function (): void {});
-pcntl_signal(SIGUSR2, SIG_IGN);
-Assert::true(childRaising(SIGUSR2), 'SIG_IGN must keep the signal ignored');
-
-pcntl_signal(SIGUSR2, static function (): void {});
-pcntl_signal(SIGUSR2, SIG_DFL);
-Assert::false(childRaising(SIGUSR2), 'SIG_DFL must restore the default action');
-
-/* Forking must not end the waits of the process that forked */
-pcntl_signal(SIGUSR2, static function (): void {});
-$pid = pcntl_fork();
-if ($pid === 0) {
-    usleep(100_000);
-    exit(0);
-}
-$started = microtime(true);
-Assert::same(msleep(400), 0);
-Assert::greaterThan(microtime(true) - $started, 0.3);
-pcntl_waitpid($pid, $status);
 
 echo "Done\n";
 ?>

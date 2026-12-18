@@ -3,6 +3,7 @@ swow_socket: send string
 --SKIPIF--
 <?php
 require __DIR__ . '/../include/skipif.php';
+skip_if_offline();
 ?>
 --FILE--
 <?php

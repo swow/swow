@@ -2,6 +2,9 @@
 swow_misc: trig deprecation and errors in coroutine
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan cannot handle PHP bailout');
+}
 require __DIR__ . '/../include/skipif.php';
 skip_if(PHP_VERSION_ID >= 80200 || PHP_VERSION_ID < 70200, 'no proper deprecation in this version of PHP');
 ?>

@@ -2,6 +2,9 @@
 swow_process: pcntl_signal(SIGCHLD) of another coroutine keeps a wait for a child working
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan cannot handle non-exec fork after fiber creation');
+}
 require __DIR__ . '/../include/skipif.php';
 skip_if_win();
 skip_if_extension_not_exist('pcntl');
