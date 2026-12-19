@@ -2,6 +2,9 @@
 swow_process: pcntl_wait() and pcntl_waitpid() wait without blocking the scheduler
 --SKIPIF--
 <?php
+if (getenv('SWOW_TSAN') !== false) {
+    exit('skip TSan cannot handle non-exec fork after fiber creation');
+}
 require __DIR__ . '/../include/skipif.php';
 skip_if_win();
 skip_if_extension_not_exist('pcntl');
@@ -40,9 +43,9 @@ function probe(): array
 {
     $results = [];
 
-    $pid = forkWorker(50, 3);
+    $reapedPid = forkWorker(50, 3);
     $status = 'untouched';
-    $results['waitpid'] = [pcntl_waitpid($pid, $status) === $pid, pcntl_wifexited($status), pcntl_wexitstatus($status)];
+    $results['waitpid'] = [pcntl_waitpid($reapedPid, $status) === $reapedPid, pcntl_wifexited($status), pcntl_wexitstatus($status)];
 
     $pid = forkWorker(50, -9);
     $results['waitpid signaled'] = [pcntl_waitpid($pid, $status) === $pid, pcntl_wifsignaled($status), pcntl_wtermsig($status)];
@@ -60,7 +63,7 @@ function probe(): array
     $results['no child'] = [pcntl_waitpid(-1, $status), $status, pcntl_get_last_error() === PCNTL_ECHILD];
     $status = 8;
     $results['wait without child'] = [pcntl_wait($status), $status, pcntl_get_last_error() === PCNTL_ECHILD];
-    $results['unknown pid'] = [pcntl_waitpid(999999, $status), pcntl_get_last_error() === PCNTL_ECHILD];
+    $results['unknown pid'] = [pcntl_waitpid($reapedPid, $status), pcntl_get_last_error() === PCNTL_ECHILD];
 
     return $results;
 }

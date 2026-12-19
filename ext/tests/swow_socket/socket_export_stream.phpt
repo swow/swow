@@ -92,7 +92,7 @@ if (PHP_OS_FAMILY !== 'Windows') {
     Coroutine::run(static function () use ($server, $random): void {
         $server->bind(SERVER_SOCK1)->listen();
         $connection = $server->accept();
-        $red = $connection->recvString(TEST_MAX_LENGTH, 0);
+        $red = $connection->recvString(TEST_MAX_LENGTH);
         $connection->send($red);
         $connection->close();
         $server->close();
@@ -104,7 +104,7 @@ if (PHP_OS_FAMILY !== 'Windows') {
     Coroutine::run(static function () use ($server, $random): void {
         $server->bind(SERVER_SOCK3)->listen();
         $connection = $server->accept();
-        $red = $connection->recvString(TEST_MAX_LENGTH, 0);
+        $red = $connection->recvString(TEST_MAX_LENGTH);
         $connection->send($red);
         $connection->close();
         $server->close();

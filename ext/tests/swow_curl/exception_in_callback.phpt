@@ -4,6 +4,7 @@ swow_curl: exception in callback
 <?php
 require __DIR__ . '/../include/skipif.php';
 skip_if(!Swow\Extension::isBuiltWith('curl'), 'extension must be built with libcurl');
+skip_if_offline();
 needs_php_version('>=', '8.1');
 skip_if(PHP_OS === 'Darwin', 'curl hook is not working properly on macOS');
 require __DIR__ . '/../include/bootstrap.php';

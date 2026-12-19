@@ -72,9 +72,13 @@ final class BuilderTest extends TestCase
         if (!($makefileExists = file_exists($makefilePath))) {
             file_put_contents($makefilePath, '');
         }
-        $this->assertStringContainsString('cleaner.sh', $output);
-        if (!$makefileExists) {
-            unlink($makefilePath);
+        try {
+            $output = $this->exec(longOptions: ['clean']);
+            $this->assertStringContainsString('cleaner.sh', $output);
+        } finally {
+            if (!$makefileExists) {
+                @unlink($makefilePath);
+            }
         }
         $output = $this->exec(longOptions: ['debug']);
         $this->assertStringContainsString('--enable-swow-debug', $output);

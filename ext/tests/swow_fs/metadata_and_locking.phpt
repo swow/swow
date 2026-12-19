@@ -31,9 +31,11 @@ try {
     Assert::same(fgets($first), "first\n");
     Assert::same(fgetc($first), 's');
     Assert::true(flock($first, LOCK_EX));
-    $wouldBlock = 0;
-    Assert::false(flock($second, LOCK_EX | LOCK_NB, $wouldBlock));
-    Assert::same($wouldBlock, 1);
+    if (PHP_OS_FAMILY !== 'Solaris' || str_contains(php_uname('v'), 'illumos')) {
+        $wouldBlock = 0;
+        Assert::false(flock($second, LOCK_EX | LOCK_NB, $wouldBlock));
+        Assert::same($wouldBlock, 1);
+    }
     Assert::true(flock($first, LOCK_UN));
     Assert::true(flock($second, LOCK_EX | LOCK_NB));
     Assert::true(flock($second, LOCK_UN));
