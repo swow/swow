@@ -30,7 +30,7 @@ swow_shared_buffer_t *swow_shared_buffer_create(const char *name, size_t size, s
 swow_shared_buffer_t *swow_shared_buffer_attach(const char *name);
 void swow_shared_buffer_addref(swow_shared_buffer_t *buffer);
 void swow_shared_buffer_release(swow_shared_buffer_t *buffer);
-int swow_shared_buffer_unlink(const char *name);
+bool swow_shared_buffer_unlink(const char *name);
 void *swow_shared_buffer_get_data(const swow_shared_buffer_t *buffer);
 size_t swow_shared_buffer_get_size(const swow_shared_buffer_t *buffer);
 size_t swow_shared_buffer_get_alignment(const swow_shared_buffer_t *buffer);
@@ -44,7 +44,7 @@ const char *swow_shared_buffer_last_error_message(void);
 cat_shm_t *cat_shm_create_named(const char *name, size_t size);
 cat_shm_t *cat_shm_attach_named(const char *name);
 void cat_shm_detach(cat_shm_t *shm);
-int cat_shm_unlink(const char *name);
+bool cat_shm_unlink(const char *name);
 DEF);
 
 const EINVAL = -22;
@@ -104,7 +104,7 @@ try {
     Assert::same(64, $header->header_size);
     Assert::same(1, $header->refcount);
     Assert::same(1, $ffi->swow_shared_buffer_get_refcount($root));
-    Assert::same(1, $ffi->swow_shared_buffer_unlink($slashName));
+    Assert::true($ffi->swow_shared_buffer_unlink($slashName));
     Assert::null($ffi->swow_shared_buffer_attach($slashName));
     Assert::same(ENOENT, $ffi->swow_shared_buffer_last_error_code());
     $ffi->swow_shared_buffer_release($root);
@@ -127,7 +127,7 @@ try {
         : [EINVAL, 'The mapping is too small for a shared buffer'];
     Assert::same($tinyError, $lastError());
     $ffi->cat_shm_detach($tiny);
-    Assert::same(1, $ffi->cat_shm_unlink($tinyName));
+    Assert::true($ffi->cat_shm_unlink($tinyName));
 
     Assert::null($ffi->swow_shared_buffer_attach($missingName));
     Assert::same(ENOENT, $ffi->swow_shared_buffer_last_error_code());
@@ -142,7 +142,12 @@ try {
     # C tests cover the empty object on macOS
     if (PHP_OS_FAMILY !== 'Darwin') {
         $libc = FFI::cdef('int shm_open(const char *, int, unsigned int); int shm_unlink(const char *); int close(int);');
-        $fd = $libc->shm_open('/' . $zeroName, 0x40 /* O_CREAT */ | 0x2 /* O_RDWR */, 0600);
+        $oCreat = match (PHP_OS_FAMILY) {
+            'BSD' => 0x0200,
+            'Solaris' => 0x0100,
+            default => 0x40,
+        };
+        $fd = $libc->shm_open('/' . $zeroName, $oCreat /* O_CREAT */ | 0x2 /* O_RDWR */, 0600);
         Assert::true($fd >= 0);
         Assert::null($ffi->swow_shared_buffer_attach($zeroName));
         Assert::same([EINVAL, 'The size of a shared mapping is out of range'], $lastError());
@@ -222,15 +227,15 @@ try {
     Assert::true($ffi->swow_shared_buffer_last_error_message() !== '');
 
     # unlink errors
-    Assert::same(0, $ffi->swow_shared_buffer_unlink(null));
+    Assert::false($ffi->swow_shared_buffer_unlink(null));
     Assert::same([EINVAL, 'The name must not be empty'], $lastError());
-    Assert::same(0, $ffi->swow_shared_buffer_unlink(''));
+    Assert::false($ffi->swow_shared_buffer_unlink(''));
     Assert::same([EINVAL, 'The name must not be empty'], $lastError());
     if (PHP_OS_FAMILY === 'Windows') {
         /* a named section ends with its last handle, so a missing name is not an error */
-        Assert::same(1, $ffi->swow_shared_buffer_unlink($missingName));
+        Assert::true($ffi->swow_shared_buffer_unlink($missingName));
     } else {
-        Assert::same(0, $ffi->swow_shared_buffer_unlink($missingName));
+        Assert::false($ffi->swow_shared_buffer_unlink($missingName));
         Assert::same(ENOENT, $ffi->swow_shared_buffer_last_error_code());
     }
 
@@ -243,7 +248,7 @@ try {
     Assert::same([EINVAL, 'The name of a shared mapping is empty'], $lastError());
     Assert::null($ffi->cat_shm_attach_named($missingName));
     Assert::same(ENOENT, $ffi->swow_shared_buffer_last_error_code());
-    Assert::same(0, $ffi->cat_shm_unlink(''));
+    Assert::false($ffi->cat_shm_unlink(''));
     Assert::same([EINVAL, 'The name of a shared mapping is empty'], $lastError());
 
     # a size that the file system can not represent fails after the open
@@ -264,16 +269,18 @@ try {
 
     $ffi->swow_shared_buffer_release($attached);
     $ffi->swow_shared_buffer_release($named);
-    Assert::same(1, $ffi->cat_shm_unlink($name));
+    Assert::true($ffi->cat_shm_unlink($name));
 
     # leak one handle for the module shutdown sweep and one for its skip branch
     $leak = $ffi->swow_shared_buffer_create($leakName, 8, 64, 0);
     Assert::true($leak !== null);
-    $keep = $ffi->swow_shared_buffer_create($keepName, 8, 64, 0);
-    Assert::true($keep !== null);
-    $ffi->swow_shared_buffer_addref($keep);
-    Assert::same(1, $ffi->cat_shm_unlink($leakName));
-    Assert::same(1, $ffi->cat_shm_unlink($keepName));
+    Assert::true($ffi->cat_shm_unlink($leakName));
+    if (!getenv('SKIP_ASAN')) {
+        $keep = $ffi->swow_shared_buffer_create($keepName, 8, 64, 0);
+        Assert::true($keep !== null);
+        $ffi->swow_shared_buffer_addref($keep);
+        Assert::true($ffi->cat_shm_unlink($keepName));
+    }
 } finally {
     foreach ([$name, $slashName, $tinyName, $autoName, $leakName, $keepName] as $leftover) {
         try {

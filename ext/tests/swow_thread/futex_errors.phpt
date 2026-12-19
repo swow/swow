@@ -6,6 +6,7 @@ if (!PHP_ZTS) {
     exit('skip ZTS only');
 }
 require __DIR__ . '/../include/skipif.php';
+skip_if(PHP_OS_FAMILY === 'Solaris', 'Futex is not supported on Solaris');
 ?>
 --FILE--
 <?php

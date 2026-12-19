@@ -21,24 +21,24 @@ typedef struct swow_futex_s swow_futex_t;
 typedef struct cat_shm_s cat_shm_t;
 
 swow_futex_t *swow_futex_get(void *object);
-int swow_futex_wait(swow_futex_t *futex, int expected, long long timeout);
-int swow_futex_wake(swow_futex_t *futex, int count);
+bool swow_futex_wait(swow_futex_t *futex, int expected, long long timeout);
+bool swow_futex_wake(swow_futex_t *futex, int count);
 int swow_futex_get_value(const swow_futex_t *futex);
 int swow_futex_add(swow_futex_t *futex, int delta);
-int swow_futex_compare_exchange(swow_futex_t *futex, int expected, int new_value);
+bool swow_futex_compare_exchange(swow_futex_t *futex, int expected, int new_value);
 int swow_futex_exchange(swow_futex_t *futex, int new_value);
 
 cat_shm_t *cat_shm_create_named(const char *name, size_t size);
 void cat_shm_detach(cat_shm_t *shm);
-int cat_shm_unlink(const char *name);
+bool cat_shm_unlink(const char *name);
 DEF);
 
 Assert::null($ffi->swow_futex_get(null));
-Assert::same(0, $ffi->swow_futex_wait(null, 0, -1));
-Assert::same(0, $ffi->swow_futex_wake(null, 1));
+Assert::false($ffi->swow_futex_wait(null, 0, -1));
+Assert::false($ffi->swow_futex_wake(null, 1));
 Assert::same(0, $ffi->swow_futex_get_value(null));
 Assert::same(0, $ffi->swow_futex_add(null, 1));
-Assert::same(0, $ffi->swow_futex_compare_exchange(null, 0, 1));
+Assert::false($ffi->swow_futex_compare_exchange(null, 0, 1));
 Assert::same(0, $ffi->swow_futex_exchange(null, 0));
 
 # a mapping smaller than the futex payload is rejected; macOS maps a shared
