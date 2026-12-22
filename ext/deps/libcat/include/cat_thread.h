@@ -177,8 +177,9 @@ CAT_API cat_bool_t cat_thread_create_ex(cat_thread_t *thread, cat_thread_routine
  * gives its thread back to the event loop, and every other coroutine of it keeps
  * running.
  *
- * Only one joiner receives cat_true; it waits for concurrent joiners to release
- * the object before returning, so the winner may free thread immediately.
+ * Only one joiner receives cat_true; it waits for the joiners that are already
+ * inside this call to release the object before returning. The winner may then
+ * free thread, provided that no other caller can still start a join on it.
  *
  * cat_false on a timeout (CAT_ETIMEDOUT), on a thread that is not joinable
  * (CAT_EMISUSE), and when a thread tries to join itself (CAT_EMISUSE)

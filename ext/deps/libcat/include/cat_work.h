@@ -34,7 +34,9 @@ typedef enum cat_work_kind_e {
 } cat_work_kind_t;
 
 /* function must not be null, it runs on a worker thread
- * cleanup runs on the calling coroutine after the work, or when the request is refused */
+ * cleanup runs on the calling coroutine after the work, or when the request is refused
+ * a refused request has run cleanup before cat_work() returns cat_false, and a canceled one
+ * runs it later, so a caller must not touch data after cat_false when cleanup frees it */
 CAT_API cat_bool_t cat_work(cat_work_kind_t kind, cat_work_function_t function, cat_work_cleanup_callback_t cleanup, cat_data_t *data, cat_timeout_t timeout);
 
 #ifdef __cplusplus
