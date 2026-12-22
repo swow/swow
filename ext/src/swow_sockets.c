@@ -828,7 +828,20 @@ static PHP_FUNCTION(swow_socket_close)
     php_socket *sock = swow_sockets_from_args(execute_data);
 
     if (sock != NULL) {
-        swow_stream_fd_closing(sock->bsd_socket);
+        /* The coroutines that wait for the socket run before the native close, because their
+         * polls need the descriptor. The Socket is closed for them already, as after a native
+         * socket_close(): they can neither close it under this call nor wait for it again. */
+        php_socket_t fd = sock->bsd_socket;
+        bool has_stream = !Z_ISUNDEF(sock->zstream) && Z_RES(sock->zstream)->type >= 0;
+        sock->bsd_socket = -1;
+        swow_stream_fd_closing(fd);
+        if (has_stream && Z_RES(sock->zstream)->type < 0) {
+            /* one of them closed the stream that owns the descriptor, nothing is left to close */
+            zval_ptr_dtor(&sock->zstream);
+            ZVAL_UNDEF(&sock->zstream);
+            return;
+        }
+        sock->bsd_socket = fd;
     }
     swow_original_socket_close(INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
