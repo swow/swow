@@ -31,7 +31,8 @@
  * | socket_read, socket_recv,         | ported, with MSG_DONTWAIT and waits; a stream socket  |
  * | socket_write, socket_send         | gets the whole buffer as the native blocking call     |
  * |                                   | does, in pieces that never block                      |
- * | socket_recvfrom, socket_recvmsg,  | the native function with O_NONBLOCK, which reports    |
+ * | socket_recvfrom, socket_recvmsg,  | the native function with O_NONBLOCK (and MSG_DONTWAIT |
+ * |                                   | where it takes flags), which reports                  |
  * | socket_sendto, socket_sendmsg,    | EAGAIN or EINPROGRESS without a warning; it runs      |
  * | socket_accept, socket_connect     | again after the wait, and after a timeout its EAGAIN  |
  * |                                   | is the one of a timed out native call                 |
@@ -190,19 +191,78 @@ static zend_long swow_sockets_flags_from_args(zend_execute_data *execute_data, u
     return Z_TYPE_P(arg) == IS_LONG ? Z_LVAL_P(arg) : 0;
 }
 
-/* Run the native function on the socket in non-blocking mode. Leave O_NONBLOCK
- * enabled afterwards (matching swow_stream_wait_fd_ex(..., false)) because a
- * prefork child shares the open file description and clearing O_NONBLOCK would
- * drop a concurrent accept() in another process into a blocking syscall. */
-static void swow_sockets_call_nonblocking(php_socket *sock, zif_handler handler, INTERNAL_FUNCTION_PARAMETERS)
+/* The processes of a prefork server share the open file description of a listening socket, and
+ * accept() has no MSG_DONTWAIT: a process that restored the blocking mode would let accept()
+ * block the event loop of another one. A listening socket that Swow waits for therefore keeps
+ * O_NONBLOCK; every other socket gets its mode back (see swow_sockets_call_nonblocking()). */
+static bool swow_sockets_set_nonblocking(php_socket_t fd)
+{
+    int flags = fcntl(fd, F_GETFL);
+
+    return flags != -1 && !(flags & O_NONBLOCK) && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+/* macOS defines SO_ACCEPTCONN without support for it, no socket counts as listening there */
+static bool swow_sockets_is_listening(php_socket_t fd)
+{
+    int listening = 0;
+    socklen_t length = sizeof(listening);
+
+    return getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &length) == 0 && listening != 0;
+}
+
+/* Call the native function with MSG_DONTWAIT in its flags argument. The flag belongs to this
+ * call only, while another process that shares the socket may clear O_NONBLOCK at any time. */
+static void swow_sockets_call_dontwait(zif_handler handler, uint32_t flags_position, INTERNAL_FUNCTION_PARAMETERS)
+{
+    if (ZEND_NUM_ARGS() >= flags_position) {
+        zval *arg = ZEND_CALL_ARG(execute_data, flags_position);
+        if (Z_TYPE_P(arg) == IS_LONG) {
+            zend_long flags = Z_LVAL_P(arg);
+            Z_LVAL_P(arg) = flags | MSG_DONTWAIT;
+            handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+            Z_LVAL_P(arg) = flags;
+            return;
+        }
+    } else if (ZEND_NUM_ARGS() == flags_position - 1 && ZEND_NUM_ARGS() >= execute_data->func->common.required_num_args) {
+        /* the frame has no room for an omitted argument, so the call gets a frame of its own */
+        zend_internal_function function = execute_data->func->internal_function;
+        zval params[4];
+        ZEND_ASSERT(flags_position <= sizeof(params) / sizeof(params[0]));
+        for (uint32_t i = 0; i < flags_position - 1; i++) {
+            ZVAL_COPY_VALUE(&params[i], ZEND_CALL_ARG(execute_data, i + 1));
+        }
+        ZVAL_LONG(&params[flags_position - 1], MSG_DONTWAIT);
+        function.handler = handler;
+        zend_call_known_function((zend_function *) &function, NULL, NULL, return_value, flags_position, params, NULL);
+        return;
+    }
+    /* an argument that the native function converts or refuses */
+    handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+}
+
+/* Run the native function on the socket in non-blocking mode; flags_position is the position
+ * of its flags argument, or 0 when it has none. O_NONBLOCK covers what MSG_DONTWAIT does not:
+ * connect(), a large send() on macOS and AF_UNIX streams on Solaris. It is taken back, because
+ * code that is not hooked and the programs started with the descriptor see it too. */
+static void swow_sockets_call_nonblocking(php_socket *sock, zif_handler handler, uint32_t flags_position, INTERNAL_FUNCTION_PARAMETERS)
 {
     php_socket_t fd = sock->bsd_socket;
     int flags = fcntl(fd, F_GETFL);
+    bool toggle = flags != -1 && !(flags & O_NONBLOCK);
 
-    if (flags != -1 && !(flags & O_NONBLOCK)) {
+    if (toggle) {
         (void) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
-    handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (flags_position != 0) {
+        swow_sockets_call_dontwait(handler, flags_position, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    } else {
+        handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    }
+    /* a warning handler may have closed the socket */
+    if (toggle && sock->bsd_socket == fd) {
+        (void) fcntl(fd, F_SETFL, flags);
+    }
 }
 
 /* {{{ reads and writes */
@@ -566,7 +626,7 @@ static PHP_FUNCTION(swow_socket_send)
  * call that fails at once natively (a socket that is not connected or not listening, a bad
  * argument) fails at once here too. After the timeout of the socket the last attempt gives
  * the EAGAIN of a timed out native call. */
-static void swow_sockets_call_waiting(php_socket *sock, int events, zif_handler original_handler, INTERNAL_FUNCTION_PARAMETERS)
+static void swow_sockets_call_waiting(php_socket *sock, int events, zif_handler original_handler, uint32_t flags_position, INTERNAL_FUNCTION_PARAMETERS)
 {
     int sock_error = sock->error;
     int last_error = swow_sockets_globals()->last_error;
@@ -574,7 +634,7 @@ static void swow_sockets_call_waiting(php_socket *sock, int events, zif_handler 
     cat_msec_t start = cat_time_msec();
 
     for (;;) {
-        swow_sockets_call_nonblocking(sock, original_handler, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        swow_sockets_call_nonblocking(sock, original_handler, flags_position, INTERNAL_FUNCTION_PARAM_PASSTHRU);
         if (Z_TYPE_P(return_value) != IS_FALSE || EG(exception) || IS_INVALID_SOCKET(sock) ||
             (swow_sockets_globals()->last_error != EAGAIN && swow_sockets_globals()->last_error != EWOULDBLOCK)) {
             return;
@@ -600,7 +660,7 @@ static void swow_sockets_wait_then_call(INTERNAL_FUNCTION_PARAMETERS, int events
         original_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
-    swow_sockets_call_waiting(sock, events, original_handler, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    swow_sockets_call_waiting(sock, events, original_handler, flags_position, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 }
 
 static PHP_FUNCTION(swow_socket_recvfrom)
@@ -630,6 +690,8 @@ static PHP_FUNCTION(swow_socket_sendmsg)
 static PHP_FUNCTION(swow_socket_accept)
 {
     php_socket *sock = swow_sockets_from_args(execute_data);
+    php_socket_t fd;
+    bool changed;
 
     if (sock == NULL || !swow_sockets_is_blocking(sock)) {
         swow_original_socket_accept(INTERNAL_FUNCTION_PARAM_PASSTHRU);
@@ -637,7 +699,17 @@ static PHP_FUNCTION(swow_socket_accept)
     }
     /* Processes of a prefork server wait on the same listening socket, and another one may
      * take the connection between the wake-up and the accept(): it is tried again then. */
-    swow_sockets_call_waiting(sock, POLLIN, swow_original_socket_accept, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    fd = sock->bsd_socket;
+    changed = swow_sockets_set_nonblocking(fd);
+    swow_sockets_call_waiting(sock, POLLIN, swow_original_socket_accept, 0, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    if (changed && sock->bsd_socket == fd && Z_TYPE_P(return_value) == IS_FALSE &&
+        (swow_sockets_globals()->last_error == EINVAL || swow_sockets_globals()->last_error == EOPNOTSUPP)) {
+        /* not a listening socket (the native function sets no error on the object) */
+        int flags = fcntl(fd, F_GETFL);
+        if (flags != -1) {
+            (void) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        }
+    }
     if (Z_TYPE_P(return_value) == IS_OBJECT) {
         /* BSD systems copy O_NONBLOCK of the listening socket to the accepted one;
          * use sock->blocking (true here) rather than fcntl(F_GETFL) on the listening fd */
@@ -662,7 +734,7 @@ static PHP_FUNCTION(swow_socket_connect)
     sock_error = sock->error;
     last_error = swow_sockets_globals()->last_error;
     /* the native function parses the address and reports EINPROGRESS without a warning */
-    swow_sockets_call_nonblocking(sock, swow_original_socket_connect, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    swow_sockets_call_nonblocking(sock, swow_original_socket_connect, 0, INTERNAL_FUNCTION_PARAM_PASSTHRU);
     if (Z_TYPE_P(return_value) != IS_FALSE || IS_INVALID_SOCKET(sock)) {
         return;
     }
@@ -726,6 +798,10 @@ static bool swow_sockets_select_add(zval *array, short events, cat_pollfd_t **fd
         if (*nfds == *size) {
             *size = *size * 2 + 8;
             *fds = (cat_pollfd_t *) erealloc(*fds, sizeof(**fds) * *size);
+        }
+        if (events == POLLIN && swow_sockets_is_blocking(sock) && swow_sockets_is_listening(sock->bsd_socket)) {
+            /* the end of the wait must not clear O_NONBLOCK under the accept() of another process */
+            (void) swow_sockets_set_nonblocking(sock->bsd_socket);
         }
         (*fds)[*nfds].fd = sock->bsd_socket;
         (*fds)[*nfds].events = events;
