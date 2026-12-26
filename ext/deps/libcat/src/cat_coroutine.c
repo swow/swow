@@ -1451,7 +1451,10 @@ CAT_API cat_coroutine_t *cat_coroutine_scheduler_close(void)
 
     /* wait all coroutines done before we close scheduler */
     while (1) {
-        if (cat_coroutine_wait_all() && cat_queue_empty(&CAT_COROUTINE_G(waiters))) {
+        /* a waiter woken together with this one may have started new work,
+         * so close only when the caller is the last coroutine left */
+        if (cat_coroutine_wait_all() && cat_queue_empty(&CAT_COROUTINE_G(waiters)) &&
+            CAT_COROUTINE_G(count) == 1) {
             break;
         }
     }
@@ -1549,8 +1552,6 @@ CAT_API void cat_coroutine_notify_all(void)
 {
     cat_queue_t *waiters = &CAT_COROUTINE_G(waiters);
     cat_coroutine_count_t count = CAT_COROUTINE_G(waiter_count);
-    cat_coroutine_count_t active_caller =
-        (CAT_COROUTINE_G(current) != CAT_COROUTINE_G(scheduler)) ? 1 : 0;
     /* Notice: coroutine may re-wait after resume immediately, so we must record count here,
      * otherwise it will always be resumed */
     while (count--) {
@@ -1560,10 +1561,6 @@ CAT_API void cat_coroutine_notify_all(void)
         /* a resumed waiter can take another waiter with it, so the recorded count
          * can outlast the queue */
         if (unlikely(waiter == NULL)) {
-            break;
-        }
-        if (CAT_COROUTINE_G(count) > CAT_COROUTINE_G(waiter_count) + active_caller) {
-            /* a woken waiter started new work, so the rest wait for the next round */
             break;
         }
         coroutine = waiter->coroutine;
