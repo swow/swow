@@ -1,0 +1,125 @@
+name: s390x tests
+
+# Self-hosted s390x runner only executes trusted events (never unreviewed fork PRs).
+on:
+  push:
+    branches:
+      - ci
+      - develop
+    tags:
+      - 'v*'
+    paths-ignore:
+      - '**.md'
+  schedule:
+    # Run daily at 03:30 UTC (staggered from libcat s390x nightly).
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  s390x-tests:
+    name: PHP ${{ matrix.php-version }} ${{ matrix.ts }} Test on s390x
+    runs-on: [self-hosted, linux, s390x]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ['8.5', '8.4']
+        ts: ['nts', 'ts']
+      max-parallel: 1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure prebuilt s390x PHP and tools
+        run: |
+          php_prefix="/opt/php/${{ matrix.php-version }}-${{ matrix.ts }}"
+          if [ ! -x "${php_prefix}/bin/php" ]; then
+            echo "::error::Prebuilt PHP not found at ${php_prefix}"
+            exit 1
+          fi
+          {
+            echo "${php_prefix}/bin"
+            echo "/opt/tools/node/bin"
+            echo "/opt/tools"
+          } >> "$GITHUB_PATH"
+          openssl rand -writerand "$HOME/.rnd"
+
+      - name: Start local PostgreSQL server
+        run: |
+          pg_bin="$(echo /usr/lib/postgresql/*/bin)"
+          pg_data="$RUNNER_TEMP/pgsqldata"
+          rm -rf "$pg_data"
+          "$pg_bin/initdb" --locale=C -E UTF-8 -U postgres "$pg_data"
+          "$pg_bin/pg_ctl" -D "$pg_data" -o "-k $RUNNER_TEMP" -l "$RUNNER_TEMP/postgres.log" start
+
+      - name: Show environment versions
+        run: |
+          uname -a
+          php -v
+          node -v
+          composer --version
+
+      - name: Setup composer dependencies
+        run: |
+          php ./.github/workflows/phpunit-adapter.php ${{ matrix.php-version }}
+          composer update -o --ignore-platform-reqs
+
+      - name: Build Swow extension
+        run: |
+          cd ext
+          printf "\033[1mRun phpize\033[0m\n"
+          phpize
+          printf "\033[1mStart configure\033[0m\n"
+          ./configure --enable-swow \
+            --enable-swow-debug \
+            --enable-swow-ssl \
+            --enable-swow-curl \
+            --enable-swow-pdo-pgsql
+          printf "\033[1mStart build Swow\033[0m\n"
+          make -j"$(nproc)"
+          printf "\033[1mDone build Swow\033[0m\n"
+          php -d extension=.libs/swow.so --ri swow
+          printf "\033[1mInstall Swow\033[0m\n"
+          make install-modules
+
+      - name: Run extension tests
+        id: test-extension
+        env:
+          TEST_SWOW_HTTP2: '1'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          TEST_SWOW_POSTGRESQL=1 composer test-extension .
+
+      - name: Run library tests
+        id: test-library
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          composer test-library
+
+      - name: Run PHPT from php-src
+        id: test-php-src
+        timeout-minutes: 30
+        continue-on-error: true
+        run: |
+          script -eqc ./.github/workflows/run-php-src-tests.sh
+
+      - name: Upload upstream compatibility reports
+        if: always() && steps.test-php-src.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: php-src-Linux-s390x-${{ matrix.php-version }}-${{ matrix.ts }}
+          path: ${{ runner.temp }}/php-src-reports
+          retention-days: 7
+
+      - name: Fail if required tests failed
+        if: always() && (steps.test-extension.outcome != 'success' || steps.test-library.outcome != 'success')
+        run: exit 1
