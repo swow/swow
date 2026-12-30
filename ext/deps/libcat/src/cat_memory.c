@@ -201,6 +201,9 @@ CAT_API int cat_bit_pos(uintmax_t num)
 
 CAT_API uint64_t cat_hton64(uint64_t host)
 {
+#ifdef CAT_BIG_ENDIAN
+    return host;
+#else
     uint64_t ret = 0;
     uint32_t high, low;
 
@@ -214,10 +217,14 @@ CAT_API uint64_t cat_hton64(uint64_t host)
     ret |= high;
 
     return ret;
+#endif
 }
 
 CAT_API uint64_t cat_ntoh64(uint64_t network)
 {
+#ifdef CAT_BIG_ENDIAN
+    return network;
+#else
     uint64_t ret = 0;
     uint32_t high, low;
 
@@ -231,4 +238,5 @@ CAT_API uint64_t cat_ntoh64(uint64_t network)
     ret |= high;
 
     return ret;
+#endif
 }

@@ -23,6 +23,17 @@
 # define CAT_GCC_VERSION 0
 #endif
 
+/* byte order */
+#if defined(WORDS_BIGENDIAN) || \
+    (defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) || \
+    defined(__BIG_ENDIAN__) || defined(__ARMEB__) || defined(__THUMBEB__) || defined(__AARCH64EB__) || \
+    defined(_MIPSEB) || defined(__MIPSEB) || defined(__MIPSEB__) || \
+    defined(__s390__) || defined(__s390x__)
+# define CAT_BIG_ENDIAN 1
+#else
+# define CAT_LITTLE_ENDIAN 1
+#endif
+
 /* compatibility with non-clang compilers */
 #ifndef __has_attribute
 # define __has_attribute(x) 0

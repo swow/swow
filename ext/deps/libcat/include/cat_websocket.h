@@ -115,6 +115,16 @@ CAT_API uint8_t cat_websocket_calculate_header_size(uint64_t payload_length, cat
 
 typedef struct cat_websocket_header_s {
     /* public readable/writable */
+#ifdef CAT_BIG_ENDIAN
+    uint8_t fin :1;
+    uint8_t rsv1 :1;
+    uint8_t rsv2 :1;
+    uint8_t rsv3 :1;
+    uint8_t opcode :4;
+    /* public readable / protected writable (should be written by API) */
+    uint8_t mask :1;
+    uint8_t payload_length :7;
+#else
     uint8_t opcode :4;
     uint8_t rsv3 :1;
     uint8_t rsv2 :1;
@@ -123,6 +133,7 @@ typedef struct cat_websocket_header_s {
     /* public readable / protected writable (should be written by API) */
     uint8_t payload_length :7;
     uint8_t mask :1;
+#endif
     uint8_t extended_payload_length[8];
     char masking_key[CAT_WEBSOCKET_MASKING_KEY_LENGTH];
 } cat_websocket_header_t;
