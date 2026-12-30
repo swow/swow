@@ -72,7 +72,7 @@ jobs:
     runs-on: "ubuntu-latest"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -180,7 +180,7 @@ jobs:
     steps:
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -270,7 +270,7 @@ jobs:
 
       - name: Upload upstream compatibility reports
         if: always() && steps.test-php-src.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: php-src-${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
           path: ${{ runner.temp }}/php-src-reports
@@ -294,7 +294,7 @@ jobs:
           lcov --list coverage.info
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           fail_ci_if_error: true
           files: coverage.info,./lib/swow-library/build/coverage.xml
@@ -318,7 +318,7 @@ jobs:
     steps:
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -454,7 +454,7 @@ jobs:
 
       - name: Upload upstream compatibility reports
         if: always() && steps.test-php-src.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: php-src-${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
           path: ${{ runner.temp }}/php-src-reports
@@ -477,7 +477,7 @@ jobs:
           lcov --list coverage.info
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           fail_ci_if_error: true
           files: coverage.info,./lib/swow-library/build/coverage.xml
@@ -500,7 +500,7 @@ jobs:
       max-parallel: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -523,7 +523,7 @@ jobs:
           }
 
       - name: Restore cache for Visual Studio build tools
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: restore-cache
         if: matrix.vsver == '16' && steps.preinstalled-toolset.outputs.available != 'true'
         with:
@@ -580,7 +580,7 @@ jobs:
             Out-File -FilePath "${env:GITHUB_OUTPUT}" -Encoding utf8 -Append
 
       - name: Save cache for Visual Studio build tools
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         if: |
           matrix.vsver == '16' && steps.preinstalled-toolset.outputs.available != 'true' &&
           steps.restore-cache.outputs.cache-matched-key != steps.setup-vs-buildtools.outputs.cache-key
@@ -729,7 +729,7 @@ jobs:
 
       - name: Upload upstream compatibility reports
         if: always() && steps.test-php-src.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: php-src-${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
           path: ${{ runner.temp }}/php-src-reports
@@ -754,7 +754,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
+        uses: codecov/codecov-action@v7
         with:
           fail_ci_if_error: true
           files: coverage.xml

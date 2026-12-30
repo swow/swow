@@ -51,13 +51,13 @@ jobs:
       dllname: "php_swow-${{ github.ref_type == 'tag' && github.ref_name || github.sha }}-${{ matrix.php-version }}-${{ (matrix.ts == '0') && 'n' || '' }}ts-vs${{ matrix.vsver }}-${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ (github.event.inputs && github.event.inputs.ref) || github.ref }}
           persist-credentials: false
 
       - name: Restore cache for Visual Studio build tools
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         id: restore-cache
         if: matrix.vsver == '16'
         with:
@@ -114,7 +114,7 @@ jobs:
             Out-File -FilePath "${env:GITHUB_OUTPUT}" -Encoding utf8 -Append
 
       - name: Save cache for Visual Studio build tools
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         if: |
           matrix.vsver == '16' &&
           steps.restore-cache.outputs.cache-matched-key != steps.setup-vs-buildtools.outputs.cache-key
@@ -173,7 +173,7 @@ jobs:
           exit $ret
 
       - name: Cache build environments
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # this should be ok, but there's a bug, excluding not work properly
           # see https://github.com/actions/cache/issues/494
@@ -274,7 +274,7 @@ jobs:
           } | ConvertTo-Json -Compress | Out-File "${fn}.json" -Encoding ASCII # for no BOM
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           # see https://github.com/actions/upload-artifact/blob/main/docs/MIGRATION.md#multiple-uploads-to-the-same-named-artifact
           name: "${{ env.dllname }}"
@@ -304,7 +304,7 @@ jobs:
     needs: builddlls
     steps:
       - name: Merge Artifacts
-        uses: actions/upload-artifact/merge@v4
+        uses: actions/upload-artifact/merge@v7
         with:
           name: all-dlls
           pattern: php_swow-*
@@ -321,7 +321,7 @@ jobs:
       attestations: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -335,14 +335,14 @@ jobs:
             -prerelease $true
 
       - name: Fetch artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: all-dlls
           path: .
 
       - name: Attestation
         id: attest
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             php_swow-*.dll
