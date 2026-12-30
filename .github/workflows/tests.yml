@@ -20,6 +20,7 @@ jobs:
     name: Select test matrix
     runs-on: "ubuntu-latest"
     outputs:
+      linux: ${{ steps.select.outputs.linux }}
       unix: ${{ steps.select.outputs.unix }}
       windows: ${{ steps.select.outputs.windows }}
     steps:
@@ -60,6 +61,7 @@ jobs:
             windows='[{"php-version": "8.5", "ts": "ts", "vsver": "17"}, {"php-version": "8.2", "ts": "nts", "vsver": "16"}]'
           fi
           {
+            echo "linux=$(jq -c '{include: [., .] | [.[0][] + {os: "ubuntu-latest"}, .[1][] + {os: "ubuntu-24.04-arm"}]}' <<< "$unix")"
             echo "unix=$(jq -c '{include: .}' <<< "$unix")"
             echo "windows=$(jq -c '{include: map(. + {arch: "x64"})}' <<< "$windows")"
           } >> "$GITHUB_OUTPUT"
@@ -159,12 +161,12 @@ jobs:
         run: exit 1
 
   linux-tests:
-    name: PHP ${{ matrix.php-version }} ${{ matrix.ts }} Test on ubuntu-latest
-    runs-on: "ubuntu-latest"
+    name: PHP ${{ matrix.php-version }} ${{ matrix.ts }} Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     needs: select-matrix
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.select-matrix.outputs.unix) }}
+      matrix: ${{ fromJSON(needs.select-matrix.outputs.linux) }}
 
     services:
       postgres:
@@ -204,6 +206,18 @@ jobs:
         run: |
           php ./.github/workflows/phpunit-adapter.php ${{ matrix.php-version }}
           composer update -o --ignore-platform-reqs
+          # Warning: JIT on AArch64 doesn't support opcache.jit_buffer_size above 128M.
+          if uname -m | grep -q -e arm64 -e aarch64; then
+            php_ini="$(php -r 'echo php_ini_loaded_file();')"
+            if [ -n "$php_ini" ] && [ -f "$php_ini" ]; then
+              sudo sed -i -E 's/opcache.jit_buffer_size=.+/opcache.jit_buffer_size=128M/g' "$php_ini"
+              conf_dir="$(dirname "$php_ini")/conf.d"
+              if [ -d "$conf_dir" ]; then
+                sudo find "$conf_dir" -name '*.ini' -type f \
+                  -exec sed -i -E 's/opcache.jit_buffer_size=.+/opcache.jit_buffer_size=128M/g' {} +
+              fi
+            fi
+          fi
 
       - name: Build Swow extension
         run: |
@@ -258,7 +272,7 @@ jobs:
         if: always() && steps.test-php-src.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: php-src-${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
+          name: php-src-${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
           path: ${{ runner.temp }}/php-src-reports
           retention-days: 7
 
@@ -286,7 +300,7 @@ jobs:
           files: coverage.info,./lib/swow-library/build/coverage.xml
           token: ${{ secrets.CODECOV_TOKEN }}
           # One flag per matrix job lets Codecov carry forward the jobs a run skips.
-          flags: ${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts }}
+          flags: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts }}
           verbose: true
 
       - name: Fail if required tests failed
@@ -442,7 +456,7 @@ jobs:
         if: always() && steps.test-php-src.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: php-src-${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
+          name: php-src-${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
           path: ${{ runner.temp }}/php-src-reports
           retention-days: 7
 
@@ -469,7 +483,7 @@ jobs:
           files: coverage.info,./lib/swow-library/build/coverage.xml
           token: ${{ secrets.CODECOV_TOKEN }}
           # One flag per matrix job lets Codecov carry forward the jobs a run skips.
-          flags: ${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts }}
+          flags: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts }}
           verbose: true
 
       - name: Fail if required tests failed
@@ -717,7 +731,7 @@ jobs:
         if: always() && steps.test-php-src.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
-          name: php-src-${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
+          name: php-src-${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts || 'nts' }}
           path: ${{ runner.temp }}/php-src-reports
           retention-days: 7
 
@@ -746,7 +760,7 @@ jobs:
           files: coverage.xml
           token: ${{ secrets.CODECOV_TOKEN }}
           # One flag per matrix job lets Codecov carry forward the jobs a run skips.
-          flags: ${{ runner.os }}-${{ matrix.php-version }}-${{ matrix.ts }}
+          flags: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.php-version }}-${{ matrix.ts }}
           verbose: true
 
       - name: Fail if required tests failed

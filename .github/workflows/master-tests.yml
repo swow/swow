@@ -10,8 +10,12 @@ on:
 
 jobs:
   linux-tests:
-    name: PHP latest Test on ubuntu-latest
-    runs-on: "ubuntu-latest"
+    name: PHP latest Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['ubuntu-latest', 'ubuntu-24.04-arm']
 
     services:
       postgres:
@@ -46,7 +50,20 @@ jobs:
           extensions: curl,openssl,sockets,ffi,pdo,pdo_pgsql
 
       - name: Setup composer dependencies
-        run: composer update -o --ignore-platform-reqs
+        run: |
+          composer update -o --ignore-platform-reqs
+          # Warning: JIT on AArch64 doesn't support opcache.jit_buffer_size above 128M.
+          if uname -m | grep -q -e arm64 -e aarch64; then
+            php_ini="$(php -r 'echo php_ini_loaded_file();')"
+            if [ -n "$php_ini" ] && [ -f "$php_ini" ]; then
+              sudo sed -i -E 's/opcache.jit_buffer_size=.+/opcache.jit_buffer_size=128M/g' "$php_ini"
+              conf_dir="$(dirname "$php_ini")/conf.d"
+              if [ -d "$conf_dir" ]; then
+                sudo find "$conf_dir" -name '*.ini' -type f \
+                  -exec sed -i -E 's/opcache.jit_buffer_size=.+/opcache.jit_buffer_size=128M/g' {} +
+              fi
+            fi
+          fi
 
       - name: Build Swow extension
         run: |
