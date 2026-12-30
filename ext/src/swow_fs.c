@@ -2943,8 +2943,10 @@ static PHP_FUNCTION(swow_fileno)
     zval *zres;
     zend_resource *res;
     php_stream *stream;
-    // php may access this as pointer, so we use intptr_t to avoid stack overflow
-    intptr_t fd = -1;
+    /* php_stream_cast(PHP_STREAM_AS_FD) writes *(php_socket_t *)ret:
+     * 4-byte int on Unix (must not use 8-byte intptr_t on big-endian) and
+     * pointer-sized SOCKET on Windows. */
+    php_socket_t fd = SOCK_ERR;
 
     ZEND_PARSE_PARAMETERS_START(1, 1)
         Z_PARAM_RESOURCE(zres)
@@ -2957,20 +2959,20 @@ static PHP_FUNCTION(swow_fileno)
     }
 
     stream = (php_stream *) res->ptr;
-    if (php_stream_cast(stream, PHP_STREAM_AS_FD, (void**)&fd, 0) == FAILURE) {
+    if (php_stream_cast(stream, PHP_STREAM_AS_FD, (void **) &fd, 0) == FAILURE) {
         zend_throw_exception_ex(swow_exception_ce, 0,
             "Cannot represent a stream of type %s as a File Descriptor", stream->ops->label);
         RETURN_THROWS();
     }
 
-    // truncate to int because fd is int (i32 at most platform)
-    if ((int)fd < 0) {
+    /* truncate to int because fd is int (i32 at most platform) */
+    if (fd == SOCK_ERR || (int) fd < 0) {
         zend_throw_exception_ex(swow_exception_ce, 0, "Invalid file descriptor");
         RETURN_THROWS();
     }
 
-    // cast to zend_long because zend_long is long (i64 at most platform)
-    RETURN_LONG((zend_long)(int)fd);
+    /* cast to zend_long because zend_long is long (i64 at most platform) */
+    RETURN_LONG((zend_long) (int) fd);
 }
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_swow_pipe_from_fd, 0, 0, 2)
