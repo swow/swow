@@ -589,20 +589,26 @@ EOF
           [mips64*], [SWOW_CPU_ARCH="mips64"],
           [mips*], [SWOW_CPU_ARCH="mips32"],
           [riscv64*], [SWOW_CPU_ARCH="riscv64"],
+          [loongarch64*], [SWOW_CPU_ARCH="loongarch64"],
+          [s390x*], [SWOW_CPU_ARCH="s390x"],
+          [sparc64*], [SWOW_CPU_ARCH="sparc64"],
           [SWOW_CPU_ARCH="unsupported"]
         )
 
         AS_CASE([$SWOW_CPU_ARCH],
           [x86_64], [CAT_CONTEXT_FILE_PREFIX="x86_64_sysv"],
-          [x86], [CAT_CONTEXT_FILE_PREFIX="x86_sysv"],
+          [x86], [CAT_CONTEXT_FILE_PREFIX="i386_sysv"],
           [arm64], [CAT_CONTEXT_FILE_PREFIX="arm64_aapcs"],
           [arm], [CAT_CONTEXT_FILE_PREFIX="arm_aapcs"],
           [ppc64], [CAT_CONTEXT_FILE_PREFIX="ppc64_sysv"],
-          [ppc], [CAT_CONTEXT_FILE_PREFIX="ppc_sysv"],
+          [ppc], [CAT_CONTEXT_FILE_PREFIX="ppc32_sysv"],
           [mips64], [CAT_CONTEXT_FILE_PREFIX="mips64_n64"],
           [mips32], [CAT_CONTEXT_FILE_PREFIX="mips32_o32"],
           [riscv64], [CAT_CONTEXT_FILE_PREFIX="riscv64_sysv"],
-          [CAT_CONTEXT_FILE_PREFIX="combined_sysv"]
+          [loongarch64], [CAT_CONTEXT_FILE_PREFIX="loongarch64_sysv"],
+          [s390x], [CAT_CONTEXT_FILE_PREFIX="s390x_sysv"],
+          [sparc64], [CAT_CONTEXT_FILE_PREFIX="sparc64_sysv"],
+          [CAT_CONTEXT_FILE_PREFIX="unknown"]
         )
 
         dnl will be determined below
@@ -616,7 +622,7 @@ EOF
           [CAT_CONTEXT_FILE_SUFFIX="unknown"]
         )
 
-        if test "x${CAT_CONTEXT_FILE_SUFFIX}" = 'xunknown'; then
+        if test "x${CAT_CONTEXT_FILE_SUFFIX}" = 'xunknown' || test "x${CAT_CONTEXT_FILE_PREFIX}" = 'xunknown'; then
           AC_CHECK_HEADER(ucontext.h,
             [AC_DEFINE(CAT_COROUTINE_USE_UCONTEXT, 1, [ Cat Coroutine use ucontext ])],
             [AC_MSG_ERROR([Unsupported platform])])
